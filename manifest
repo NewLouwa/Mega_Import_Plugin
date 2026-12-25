@@ -2,7 +2,7 @@ id: mega_import
 name: MEGA Import
 metadata:
   description: Browse and import files from MEGA.nz directly inside Stash. Tile-grid file explorer, per-folder cache, real-byte download progress, size-aware timeouts, post-import tag/performer/studio bulk-apply, optional gallery creation, Auto-Tag + Identify automation.
-version: 1.9.2
+version: 1.10.0
 date: "2026-12-25 00:00:00"
 requires: []
 files:

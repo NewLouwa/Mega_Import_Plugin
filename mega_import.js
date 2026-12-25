@@ -41,6 +41,7 @@
     defaultSort: "size_asc",
     autoAddToLibrary: true,
     keepFolders: true, // recreate imported MEGA folders under the destination
+    mediaFolders: false, // ... with "pic" and "video" inside instead of the MEGA subfolders
     generateAfterScan: false,
     autoTagAfterImport: true,
     identifyAfterImport: true,
@@ -792,6 +793,7 @@
       paths.forEach(p => { if (p && p.destFilename) renames[p.path] = p.destFilename; });
       if (Object.keys(renames).length) enqArgs.dest_filenames = renames;
       if (options.folderRoots && options.folderRoots.length) enqArgs.folder_roots = options.folderRoots;
+      if (options.mediaFolders) enqArgs.media_folders = true;
       if (parallel) enqArgs.parallel = parallel;
       enqArgs.add_library = options.autoAddToLibrary !== false;
 
@@ -1278,6 +1280,7 @@
     <dl class="mega-help-dl">
       <dt>Import destination</dt><dd>Server-side path where files land. Leave blank for the plugin default (<code>~/.stash/mega_imports</code>).</dd>
       <dt>Create a folder for each imported MEGA folder</dt><dd>Importing the folder <code>Holidays</code> saves it to <code>&lt;destination&gt;/Holidays</code>, with its subfolders. Several folders each get their own; a different folder with the same name becomes <code>Holidays (2)</code>. Files selected on their own go straight into the destination.</dd>
+      <dt>Sort those folders into "pic" and "video"</dt><dd>Pictures go to <code>Holidays/pic</code> and videos to <code>Holidays/video</code>, whatever the MEGA subfolders. Other files stay in <code>Holidays</code>. Each folder you select gets its own two, so select the folders themselves and not the one above them.</dd>
       <dt>Auto-add to library</dt><dd>Registers the destination as a Stash library path so the post-import scan actually indexes it.</dd>
       <dt>Generate metadata after scan</dt><dd>Builds sprites, previews, image previews and pHashes for new items.</dd>
       <dt>Auto-Tag after import</dt><dd>Matches filenames against existing performers, tags and studios.</dd>
@@ -1800,6 +1803,7 @@
           settings.parallel,
           {
             folderRoots: settings.keepFolders ? folderRoots : [],
+            mediaFolders: settings.mediaFolders,
             autoAddToLibrary: settings.autoAddToLibrary,
             generateAfterScan: settings.generateAfterScan,
             autoTagAfterImport: settings.autoTagAfterImport,
@@ -2303,6 +2307,15 @@
           }),
           React.createElement(Form.Text, { className: "text-muted d-block mt-0 mb-2" },
             "Importing the MEGA folder \"Holidays\" saves it to <destination>/Holidays, with its subfolders. Off: all files go straight into the destination."),
+          React.createElement(Form.Check, {
+            type: "switch", id: "mega-set-mediafolders", className: "mb-1 ml-4",
+            label: "Sort those folders into \"pic\" and \"video\"",
+            checked: !!settings.mediaFolders && !!settings.keepFolders,
+            disabled: !settings.keepFolders,
+            onChange: (e) => setSettings({ mediaFolders: e.target.checked }),
+          }),
+          React.createElement(Form.Text, { className: "text-muted d-block mt-0 mb-2 ml-4" },
+            "Saves to <destination>/Holidays/pic and <destination>/Holidays/video, whatever the MEGA subfolders. To get one folder per name, select those folders and not the one above them."),
           React.createElement(Form.Check, {
             type: "switch", id: "mega-set-autoadd", className: "mb-2",
             label: "Auto-add destination to Stash library paths",

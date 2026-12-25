@@ -1247,6 +1247,14 @@ class TestQueueStateMachine(unittest.TestCase):
         self._write([])  # a later import, on its own
         self.assertEqual(self._places(b, folder_roots=["/b/trip"]), {"h2": "trip (2)"})
 
+    def test_pictures_and_videos_in_their_own_folders(self):
+        files = {"/a/Ann/1.JPG": ("h1", 4), "/a/Ann/Day 1/1.jpg": ("h2", 4), "/a/Ann/Day 1/v.mp4": ("h3", 4),
+                 "/a/Ann/x/notes.txt": ("h4", 4), "/a/Bea/v.mov": ("h5", 4), "/loose.mp4": ("h6", 4)}
+        got = self._enqueue(files, folder_roots=["/a/Ann", "/a/Bea"], media_folders=True)
+        self.assertEqual({h: str(Path(it["dest"]).relative_to(Path(self.tmpdir).resolve())) for h, it in got.items()},
+                         {"h1": "Ann/pic", "h2": "Ann/pic", "h3": "Ann/video", "h4": "Ann", "h5": "Bea/video", "h6": "."})
+        self.assertEqual({got["h1"]["fname"], got["h2"]["fname"]}, {"1.JPG", "1_h2.jpg"})
+
     def test_names_with_a_slash_are_kept_whole(self):
         real = self.mi._tree_ingest
 

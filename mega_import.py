@@ -1466,6 +1466,19 @@ def _split_root(file_path, roots):
     return root, [_safe_dirname(p) for p in inside if p]
 
 
+# Same lists as FILTER_EXTS in mega_import.js.
+_MEDIA_FOLDERS = {
+    "video": {"mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg", "ts"},
+    "pic": {"jpg", "jpeg", "png", "gif", "webp", "bmp", "tiff", "heic"},
+}
+
+
+def _media_folder(name):
+    """["pic"] or ["video"] for a file name, [] for anything else."""
+    ext = name.rsplit(".", 1)[-1].lower()
+    return [folder for folder, exts in _MEDIA_FOLDERS.items() if ext in exts]
+
+
 def _names_below(conn, handle, root_handle):
     """MEGA names of the folders between `root_handle` and the file `handle`.
     None if the file is elsewhere.  Unlike a path, this is safe with names that
@@ -2354,6 +2367,9 @@ def action_enqueue(args):
     # MEGA folders to recreate under the destination; none = everything flat.
     roots = ["/" + str(r).strip("/") for r in args.get("folder_roots") or [] if str(r).strip("/")]
 
+    # In those folders: "pic" and "video" instead of the MEGA subfolders.
+    media_folders = bool(args.get("media_folders"))
+
     m = _get_mega()
     conn = _get_tree(m)
     new_items, errors, seen, root_handles, real_names = [], [], set(), {}, {}
@@ -2388,6 +2404,8 @@ def action_enqueue(args):
                 below = _names_below(conn, fh, root_handles[root]) if root else None
                 if below is not None:
                     sub = [_safe_dirname(n) for n in below]
+                if root and media_folders:
+                    sub = _media_folder(fp)
                 real_names.update(conn.execute("SELECT handle, name FROM nodes WHERE handle=?", (fh,)).fetchall())
                 new_items.append({
                     "handle": fh, "path": fp, "size": sz,

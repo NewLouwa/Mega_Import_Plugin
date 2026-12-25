@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.10.0 — 2026-12-26
+
+### Added
+- **Pictures and videos in their own folders.** Settings → "Sort those folders into pic and video" saves an imported MEGA folder to `Holidays/pic` and `Holidays/video` instead of copying its subfolders. Off by default.
+
 ## v1.9.2 — 2026-12-26
 
 ### Fixed
