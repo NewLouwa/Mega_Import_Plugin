@@ -2422,8 +2422,21 @@ def action_enqueue(args):
             if it.get("fname") and it.get("status") != "cancelled":
                 claims.setdefault(it.get("dest"), {})[it["fname"].lower()] = it.get("handle")
         for it in sorted(new_items, key=lambda i: (i["path"], i["handle"])):
+            name = real_names.get(it["handle"]) or it["path"]
+            if "/" in name:
+                # Before 1.9.1 only the part after the "/" was kept: don't fetch
+                # a file again that is already there under that name.
+                short = _slugify_filename(name.rsplit("/", 1)[-1])
+                stem, ext = os.path.splitext(short)
+                for old in (f"{stem}_{it['handle']}{ext}", short):
+                    try:
+                        if os.path.getsize(os.path.join(it["dest"], old)) == it["size"]:
+                            name = old
+                            break
+                    except OSError:
+                        pass
             it["fname"] = _unique_filename(
-                it["dest_filename"] or real_names.get(it["handle"]) or it["path"].rsplit("/", 1)[-1],
+                it["dest_filename"] or name,
                 it["handle"], it["size"], Path(it["dest"]), claims.setdefault(it["dest"], {}))
         # Refuse now rather than fill the disk hours later.  Files already there
         # cost nothing; those still waiting in the queue do.

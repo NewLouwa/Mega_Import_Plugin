@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.9.2 — 2026-12-26
+
+### Fixed
+- Importing again a file with a `/` in its name no longer downloads it a second time when an older version had saved it under a shortened name.
+
 ## v1.9.1 — 2026-12-26
 
 ### Fixed

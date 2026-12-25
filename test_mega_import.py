@@ -1258,6 +1258,17 @@ class TestQueueStateMachine(unittest.TestCase):
             got = self._enqueue({"/a/Ann#Bea/d#1/p#q.jpg": ("h1", 4)}, paths=["/a/Ann/Bea"], folder_roots=["/a/Ann/Bea"])
         self.assertEqual((got["h1"]["dest"], got["h1"]["fname"]),
                          (str(Path(self.tmpdir).resolve() / "Ann_Bea" / "d_1"), "p_q.jpg"))
+        # Already imported by an older version, under the end of its name.
+        old = Path(got["h1"]["dest"]) / "q.jpg"
+        old.parent.mkdir(parents=True)
+        for content, name in (("1234", "q.jpg"), ("other", "p_q.jpg"), ("with id", "q_h1.jpg")):
+            old.write_text(content)
+            if name == "q_h1.jpg":
+                old.with_name(name).write_text("1234")
+            self._write([])
+            with patch.object(self.mi, "_tree_ingest", side_effect=renamed):
+                got = self._enqueue({"/a/Ann#Bea/d#1/p#q.jpg": ("h1", 4)}, paths=["/a/Ann/Bea"], folder_roots=["/a/Ann/Bea"])
+            self.assertEqual(got["h1"]["fname"], name)
 
     def test_folder_names_cannot_leave_the_destination(self):
         for bad in ("..", ".", "...", "", "/", "a/../..", "\x00", " . "):
