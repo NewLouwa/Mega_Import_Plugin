@@ -44,7 +44,7 @@ Actions
 -------
   check                              -> {"version": "mega.py X.Y.Z"}
   whoami                             -> {"email": "…"} | {"email": null}
-  login  {email, password}           -> {"email": "…", "session_token": "…"}
+  login  {email, password, mfa?}     -> {"email": "…", "session_token": "…"}
   login  {session_token}             -> {"email": "…", "session_token": "…"}
   logout                             -> {}
   list   {path}                      -> [{type, name, size, path}, …]
@@ -627,7 +627,14 @@ def _get_tree(m):
             return _tree_conn()
         print("[mega-import] fetching full MEGA tree (index miss)...", file=sys.stderr)
         t0 = _time.time()
-        files = m.get_files()
+        # MEGA can stay silent for minutes while it builds the list of a large
+        # account; mega.py gives up after 160 s, which made this fail for good.
+        normal_timeout = getattr(m, "timeout", None)
+        m.timeout = _int_env("MEGA_TREE_TIMEOUT", 600)
+        try:
+            files = m.get_files()
+        finally:
+            m.timeout = normal_timeout
         print(f"[mega-import] tree fetched: {len(files)} nodes in {_time.time()-t0:.1f}s", file=sys.stderr)
         _tree_ingest(files, sid)
     return _tree_conn()
@@ -857,6 +864,43 @@ def action_whoami(_args):
         return {"email": None, "error": _error_text(e)}
 
 
+def _login_error(e, had_code):
+    """MegaError with a readable reason for a failed email/password login."""
+    code = getattr(e, "code", None)
+    if code is None and isinstance(e, KeyError) and e.args:
+        code = e.args[0]  # mega.py has no text for newer codes such as -26
+    if code == -26:
+        return MegaError("This account needs its two-factor code.", code="mfa_required")
+    if code == -5 and had_code:
+        return MegaError("Wrong two-factor code. Try again with a new one.", code="mfa_required")
+    if code == -9:
+        return MegaError("Wrong email or password.", code="login_failed")
+    if code == -16:
+        return MegaError("MEGA has blocked this account. Check it on mega.nz.", code="login_failed")
+    if code == -4:
+        return MegaError("Too many attempts. Wait a few minutes, then try again.", code="login_failed")
+    return MegaError(str(e), code="login_failed")
+
+
+def _password_login(email, password, mfa=""):
+    """Mega() instance logged in with a password.
+
+    Mega.login() also downloads the ENTIRE account tree, only to look up the
+    trash folder, which nothing here uses.  On a large account that took
+    minutes, and the first folder listing then fetched it all over again.
+    """
+    from mega import Mega
+    m = Mega()
+    if mfa:
+        send = m._api_request
+
+        def _with_code(data):
+            return send({**data, "mfa": mfa} if isinstance(data, dict) and data.get("a") == "us" else data)
+        m._api_request = _with_code
+    m._login_user(email, password)
+    return m
+
+
 def action_login(args):
     session_token = (args.get("session_token") or "").strip()
     email = (args.get("email") or "").strip()
@@ -868,7 +912,10 @@ def action_login(args):
             m = _make_mega(sid, master_key)
             user = m.get_user()
         except Exception as e:
-            raise MegaError(f"Session token rejected by MEGA: {e}", code="login_failed")
+            if "ESID" in str(e):
+                raise MegaError(_error_text(e), code="session_expired")
+            # Network trouble says nothing about the token: the UI keeps it.
+            raise MegaError(f"Could not check the session with MEGA: {e}", code="login_failed")
         user_email = (user or {}).get("email", "?")
         token = _save_session(sid, master_key)
         return {"email": user_email, "session_token": token}
@@ -876,11 +923,11 @@ def action_login(args):
     if not email or not password:
         raise MegaError("Provide email+password or session_token", code="bad_args")
 
-    from mega import Mega
+    mfa = "".join(str(args.get("mfa") or "").split())
     try:
-        m = Mega().login(email, password)
+        m = _password_login(email, password, mfa)
     except Exception as e:
-        raise MegaError(f"Login failed: {e}", code="login_failed")
+        raise _login_error(e, bool(mfa))
 
     try:
         user = m.get_user()

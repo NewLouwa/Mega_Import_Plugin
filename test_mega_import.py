@@ -255,7 +255,7 @@ class ActionLoginTests(unittest.TestCase):
         mock_instance.master_key = bytes(16)
         mock_instance.get_user.return_value = {"email": "user@mega.nz"}
         mock_mega_cls = MagicMock()
-        mock_mega_cls.return_value.login.return_value = mock_instance
+        mock_mega_cls.return_value = mock_instance
 
         with (
             patch.dict("sys.modules", {"mega": MagicMock(Mega=mock_mega_cls)}),
@@ -264,6 +264,38 @@ class ActionLoginTests(unittest.TestCase):
             result = mega_import.action_login({"email": "user@mega.nz", "password": "pw"})
         self.assertEqual("user@mega.nz", result["email"])
         self.assertEqual("TOKEN123", result["session_token"])
+        # Mega.login() would download the whole account tree.
+        mock_instance.login.assert_not_called()
+        mock_instance.get_files.assert_not_called()
+
+    def _failed_login(self, exc, **args):
+        import mega_import
+        sent = []
+
+        class FakeMega:
+            def _api_request(self, data):
+                sent.append(data)
+                raise exc
+
+            def _login_user(self, email, password):
+                self._api_request({"a": "us", "user": email})
+        with patch.dict("sys.modules", {"mega": MagicMock(Mega=FakeMega)}):
+            with self.assertRaises(mega_import.MegaError) as cm:
+                mega_import.action_login({"email": "u", "password": "p", **args})
+        return cm.exception, sent
+
+    def test_two_factor_code_is_requested_then_sent(self):
+        err, sent = self._failed_login(KeyError(-26))
+        self.assertEqual("mfa_required", err.code)
+        self.assertNotIn("mfa", sent[0])
+        exc = Exception("EFAILED"); exc.code = -5
+        err, sent = self._failed_login(exc, mfa="123 456")
+        self.assertEqual("mfa_required", err.code)
+        self.assertEqual("123456", sent[0]["mfa"])
+
+    def test_wrong_password_message(self):
+        exc = Exception("ENOENT, Object (typically, node or user) not found"); exc.code = -9
+        self.assertEqual("Wrong email or password.", str(self._failed_login(exc)[0]))
 
     def test_session_token_login(self):
         import mega_import
@@ -685,6 +717,13 @@ class TreeIndexTests(unittest.TestCase):
         for suffix in ("", ".building"):
             try: os.unlink(self._dbpath + suffix)
             except OSError: pass
+
+    def test_tree_fetch_waits_longer_than_mega_py(self):
+        seen = []
+        m = MagicMock(sid="other-sid", timeout=160)
+        m.get_files.side_effect = lambda: seen.append(m.timeout) or _fake_files()
+        self.mod._get_tree(m).close()
+        self.assertEqual((seen, m.timeout), ([600], 160))
 
     def test_fresh_after_ingest(self):
         self.assertTrue(self.mod._tree_fresh("sid1"))

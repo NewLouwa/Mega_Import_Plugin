@@ -331,7 +331,7 @@
   //   _setApolloClient(client) -> wired by ApolloCapture component on mount
   // Copy of a request/response that is safe to log: the password and the session
   // token both give full access to the MEGA account.
-  const SECRET_KEYS = ["password", "session_token", "sessionToken"];
+  const SECRET_KEYS = ["password", "mfa", "session_token", "sessionToken"];
   const redact = (obj) => {
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
     const out = { ...obj };
@@ -377,6 +377,19 @@
       } catch (e) { logError("session hydrate", e); }
     },
 
+    // Reuse the session the Stash server already has, if any: a second browser
+    // or cleared site data then needs neither the password nor the token.
+    async _adoptServerSession() {
+      try {
+        const who = await this._runTask("whoami", {});
+        if (who && who.email) {
+          this._session = { email: who.email, sessionToken: null };
+          this._emitSessionChange();
+        }
+        return !!(who && who.email);
+      } catch (e) { logError("whoami", e); return false; }
+    },
+
     // Re-establish the server-side session from the stored token, WITHOUT a
     // password prompt or PoW.  Called once at startup (after the Apollo client
     // is ready).  The stored token is the source of truth: if it still works
@@ -387,16 +400,22 @@
       if (this._validateStarted) return this._session;
       this._validateStarted = true;
       const cached = this._session;            // from _hydrateSession at module load
-      if (!cached) return null;                // nothing stored → stay logged out
-      if (!cached.sessionToken) {              // incomplete legacy entry → clear
-        this._session = null; this._emitSessionChange(); return null;
+      if (!cached || !cached.sessionToken) {   // nothing to replay → ask the server
+        const adopted = await this._adoptServerSession();
+        if (!adopted && cached) { this._session = null; this._emitSessionChange(); }
+        return this._session;
       }
       try {
         await this.loginWithToken(cached.sessionToken);   // no PoW; refreshes token in storage
         console.log("[mega-import] session restored from stored token (no PoW)");
       } catch (e) {
-        console.warn("[mega-import] stored token rejected — clearing, login required:", e.message);
-        this._session = null; this._emitSessionChange();
+        // Only a rejected token logs out; a network error must not.
+        if (/expired|invalid session token/i.test(e.message)) {
+          console.warn("[mega-import] stored token rejected — login required:", e.message);
+          this._session = null; this._emitSessionChange();
+        } else {
+          console.warn("[mega-import] could not check the stored session, keeping it:", e.message);
+        }
       }
       return this._session;
     },
@@ -404,11 +423,11 @@
     _setApolloClient(client) { this._client = client; },
 
     // Per-action timeout overrides (ms).
-    // login must solve a SHA-256 Hashcash proof-of-work that MEGA's API
-    // requires; on a single-CPU container this can take 2-5 minutes.
+    // login may have to solve MEGA's anti-bot proof-of-work, whose difficulty
+    // MEGA chooses, so leave it plenty of room.
     // All other actions are fast network/IO calls capped at 2 minutes.
     _timeoutMs(action, sizeBytes) {
-      if (action === "login") return 10 * 60 * 1000;  // 10 min — PoW may take 3-5 min
+      if (action === "login") return 10 * 60 * 1000;  // 10 min
       // list/find/preview trigger a one-time full-tree fetch + SQLite ingest on
       // the first call after login (or after the 24h index TTL). On a large
       // account that fetch alone measured 3-5 min, so allow 15 min — otherwise
@@ -527,9 +546,9 @@
       return Promise.race([dl, stall]);
     },
 
-    async login(email, password) {
+    async login(email, password, mfa) {
       console.log("[mega-import] login: calling backend...");
-      const result = await this._runTask("login", { email, password });
+      const result = await this._runTask("login", mfa ? { email, password, mfa } : { email, password });
       if (!result || !result.email) {
         throw new Error("Backend returned no email — login may have failed silently");
       }
@@ -988,7 +1007,8 @@
     const [tokenInput, setTokenInput] = React.useState("");
     const [isLoading, setIsLoading] = React.useState(false);
     const [errorMsg, setErrorMsg] = React.useState(null);
-    const [savedToken, setSavedToken] = React.useState(null); // shown after creds login
+    const [mfa, setMfa] = React.useState("");
+    const [needsMfa, setNeedsMfa] = React.useState(false); // set once MEGA asks for the code
     const [elapsed, setElapsed] = React.useState(0); // seconds since login started
     const toast = api.hooks.useToast();
 
@@ -1001,7 +1021,7 @@
 
     const reset = () => {
       setEmail(""); setPassword(""); setTokenInput("");
-      setErrorMsg(null); setSavedToken(null);
+      setErrorMsg(null); setMfa(""); setNeedsMfa(false);
     };
 
     const handleClose = () => {
@@ -1015,15 +1035,13 @@
       if (!email || !password) { setErrorMsg("Enter your email and password."); return; }
       setIsLoading(true); setErrorMsg(null);
       try {
-        const session = await MegaApiClient.login(email, password);
-        // Show the token for the user to copy before navigating away.
-        if (session.sessionToken) { setSavedToken(session.sessionToken); return; }
+        await MegaApiClient.login(email, password, mfa.trim());
         toast.success("Logged in to MEGA");
         reset(); onClose(); onLoggedIn();
       } catch (err) {
         const msg = (err && err.message) || "Unknown error";
-        setErrorMsg("Login failed: " + msg);
-        toast.error("MEGA login failed: " + msg);
+        if (/two-factor/i.test(msg)) { setNeedsMfa(true); setMfa(""); }
+        setErrorMsg(msg);
       } finally { setIsLoading(false); }
     };
 
@@ -1038,48 +1056,9 @@
         reset(); onClose(); onLoggedIn();
       } catch (err) {
         const msg = (err && err.message) || "Unknown error";
-        setErrorMsg("Token rejected: " + msg);
-        toast.error("MEGA token login failed: " + msg);
+        setErrorMsg(msg);
       } finally { setIsLoading(false); }
     };
-
-    const handleContinueAfterToken = () => {
-      reset(); onClose(); onLoggedIn();
-    };
-
-    // Token display after successful credentials login
-    if (savedToken) {
-      return React.createElement(
-        Modal,
-        { show, className: "mega-modal", onHide: handleClose, size: "md" },
-        React.createElement(Modal.Header, { closeButton: true },
-          React.createElement("div", { className: "modal-title-with-logo" },
-            React.createElement("span", { dangerouslySetInnerHTML: { __html: megaLogoSVGLarge }, className: "mega-logo-header" }),
-            React.createElement(Modal.Title, null, "Logged in!")
-          )
-        ),
-        React.createElement(Modal.Body, null,
-          React.createElement(Alert, { variant: "success" }, "✓ Logged in to MEGA successfully."),
-          React.createElement("p", { className: "small text-muted mb-1" },
-            "Save this session token to log in next time without your password:"
-          ),
-          React.createElement(Form.Control, {
-            as: "textarea", rows: 3, readOnly: true,
-            value: savedToken,
-            className: "mb-2 font-monospace small",
-            onClick: (e) => e.target.select(),
-          }),
-          React.createElement("small", { className: "text-muted" },
-            "Click the token to select it, then copy. Keep it secret — it grants full MEGA access."
-          )
-        ),
-        React.createElement(Modal.Footer, null,
-          React.createElement(Button, { variant: "primary", onClick: handleContinueAfterToken },
-            "Continue to MEGA Browser"
-          )
-        )
-      );
-    }
 
     return React.createElement(
       Modal,
@@ -1138,9 +1117,17 @@
                   placeholder: "MEGA password", disabled: isLoading,
                 })
               ),
+              needsMfa && React.createElement(Form.Group, { className: "mb-3" },
+                React.createElement(Form.Label, null, "Two-factor code"),
+                React.createElement(Form.Control, {
+                  type: "text", value: mfa, inputMode: "numeric", autoComplete: "one-time-code",
+                  onChange: (e) => setMfa(e.target.value),
+                  placeholder: "6-digit code", disabled: isLoading, autoFocus: true,
+                })
+              ),
               React.createElement("small", { className: "text-muted d-block mt-2" },
-                "⚠ First login solves a server challenge — may take 2–5 min. ",
-                "Copy the session token shown afterwards for instant re-login."
+                "MEGA runs an anti-bot check at login, so this can take a moment. ",
+                "You then stay logged in."
               ),
               React.createElement("button", { type: "submit", style: { display: "none" } })
             )
@@ -1158,7 +1145,7 @@
                 })
               ),
               React.createElement("small", { className: "text-muted" },
-                "A session token is shown once after email/password login."
+                "Only useful to log in without the password. Copy it from Settings in a browser that is already logged in."
               ),
               React.createElement("button", { type: "submit", style: { display: "none" } })
             )
@@ -1179,7 +1166,7 @@
                 React.createElement(Icon, { icon: faSpinner, spin: true, key: "i" }),
                 elapsed < 5
                   ? ` Signing in… ${elapsed}s`
-                  : ` Solving proof-of-work… ${elapsed}s`
+                  : ` MEGA is checking the login… ${elapsed}s`
               ]
             : [React.createElement(Icon, { icon: faSignInAlt, key: "i" }), " Sign in"]
         )
@@ -1233,7 +1220,7 @@
     <h5>Getting started</h5>
     <ol>
       <li>Open <strong>MEGA</strong> from Stash's navigation to launch the browser.</li>
-      <li>Log in with your MEGA <strong>email and password</strong>. The very first login solves MEGA's proof-of-work challenge and can take <strong>a few minutes</strong> — this is normal and happens once; the session is then stored and reused, so later visits are instant.</li>
+      <li>Log in with your MEGA <strong>email and password</strong>. MEGA runs an anti-bot check, so it can take a moment. If the account uses two-factor authentication, the code is asked for next. You then stay logged in.</li>
       <li>Credentials are sent once to the Stash server to authenticate with MEGA; they are not kept in your browser.</li>
     </ol>
     <p>Use <strong>Disconnect</strong> (top-left) to log out and clear the cached tree.</p>
@@ -1289,7 +1276,7 @@
   <section class="mega-help-section">
     <h5>Troubleshooting</h5>
     <dl class="mega-help-dl">
-      <dt>Login takes minutes</dt><dd>Expected on the first login (MEGA's proof-of-work). It's cached afterwards.</dd>
+      <dt>The first folder takes minutes</dt><dd>After a login, the plugin reads the whole file list of the account once. Folders then open instantly for 24 hours.</dd>
       <dt>A download looks stuck</dt><dd>A stalled connection times out and retries automatically, resuming from its partial. If a file stays wedged, use its <strong>&#10005;</strong> to cancel and <strong>&#9654;</strong> to retry.</dd>
       <dt>Imports don't appear in the library</dt><dd>Make sure the destination is a Stash library path (enable "Auto-add to library") and that the post-import scan ran.</dd>
       <dt>Progress panel empty after reopening</dt><dd>It re-attaches on load; if the tab was closed mid-import, give it a moment to pull the queue status.</dd>
@@ -2363,6 +2350,31 @@
             )
           ),
 
+          // ---- Group: Session ----
+          session && session.sessionToken && React.createElement(
+            React.Fragment,
+            null,
+            React.createElement("h6", { className: "mega-settings-group" }, "Session"),
+            React.createElement("p", { className: "text-muted small mb-2" },
+              "You stay logged in, so you normally don't need this. The token gives full access to your MEGA account: keep it secret."),
+            React.createElement(
+              Button,
+              {
+                variant: "outline-secondary", size: "sm",
+                onClick: () => {
+                  // navigator.clipboard only exists over HTTPS or on localhost.
+                  if (navigator.clipboard) {
+                    navigator.clipboard.writeText(session.sessionToken)
+                      .then(() => toast.success("Session token copied"), e => toast.error(`Copy failed: ${e.message || e}`));
+                  } else {
+                    window.prompt("Copy the session token:", session.sessionToken);
+                  }
+                },
+              },
+              "Copy session token"
+            )
+          ),
+
           // ---- Group: Cache management ----
           React.createElement("h6", { className: "mega-settings-group" }, "Cache"),
           React.createElement("p", { className: "text-muted small mb-2" },
@@ -2547,7 +2559,9 @@
             "div",
             { className: "loader" },
             React.createElement(Icon, { icon: faSpinner, spin: true }),
-            " Loading…"
+            " Loading…",
+            React.createElement("div", { className: "small text-muted mt-2" },
+              "After a login, the plugin reads the whole file list of the account once. This can take a few minutes on a large account.")
           ),
           // Grid container — tiles flow N per row, wrapping naturally.
           React.createElement(

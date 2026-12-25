@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.6.4 — 2026-12-25
+
+### Changed
+- **Much faster login on large accounts.** `Mega.login()` downloaded the entire account tree just to find the trash folder, then the first folder listing downloaded it again. Login no longer touches the tree. This, and not only MEGA's anti-bot check, is what made it take minutes.
+- **No more token to copy at login.** Another browser reuses the session already open on the Stash server. The token stays available under Settings → Session.
+- Clearer login messages: wrong password, blocked account, too many attempts.
+
+### Added
+- **Two-factor authentication.** Accounts that use it could not log in at all. The code is asked for when MEGA requires it.
+
+### Fixed
+- `Read timed out. (read timeout=160)` on large accounts: reading the file list now waits up to 10 minutes for MEGA (`MEGA_TREE_TIMEOUT`).
+- A network error while checking the stored session no longer logs you out.
+
 ## v1.6.3 — 2026-12-25
 
 ### Added

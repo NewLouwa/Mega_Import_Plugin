@@ -26,7 +26,7 @@
   pip install --break-system-packages --no-deps mega.py
   ```
 
-- **Hashcash proof-of-work**: MEGA's API returns HTTP 402 on first login and demands a SHA-256 PoW (~12 MB buffer hashed millions of times). The plugin solves it in pure Python with multi-threaded `hashlib` (which releases the GIL for large updates). On a 4-core box this takes 2–5 minutes the first time. The session token is then cached so subsequent logins skip it.
+- **Hashcash proof-of-work**: MEGA answers a password login with HTTP 402 and a small computation to solve, as an anti-bot check. The plugin solves it by itself, normally in under a second. The session is then cached, so later visits skip it.
 
 - **MAC verification bug in `mega.py`**: many files trip a false-positive `Mismatched mac` error after a successful download. The plugin recovers automatically — finds the orphan temp file in `/tmp/megapy_*` matching the expected size, moves it into place, marks the row as `✓ (mac-skipped)`. The bytes are correct in 99 % of cases.
 
@@ -92,8 +92,8 @@ A red MEGA logo appears in the navbar (top-right). Click it to log in.
 ### Login
 
 Two modes:
-- **Email + password**: solves Hashcash PoW (~3 min wait), then shows your **session token** — copy it somewhere safe.
-- **Session token**: instant login on subsequent runs.
+- **Email + password**: takes a few seconds. If the account uses two-factor authentication, the code is asked for next. The first folder listing then reads the whole account once, which can take a few minutes.
+- **Session token**: optional, to log in without the password. Copy it from Settings → Session.
 
 ### Default destination
 
@@ -121,7 +121,7 @@ Toggle any off if you don't want it. Configure stashbox API keys under **Stash �
 |---|---|---|---|
 | Full MEGA tree | `<tmp>/.mega_tree.sqlite` (server, SQLite index) | 24 h | `mega.py.get_files()` fetches the entire account tree (slow on multi-TB accounts); indexed once so each list/find/download is an indexed query, not a full re-parse |
 | Per-folder listing | `localStorage` `mega-import:path-cache` (browser) | 1 h since last use | Stale-while-revalidate so navigation feels instant |
-| Session token | `/tmp/.mega_session.json` (server) | until logout | Skips the 3-min Hashcash PoW |
+| Session token | `/tmp/.mega_session.json` (server) | until logout | Skips the password login |
 
 Clear them via Settings panel buttons or `Disconnect`.
 
@@ -133,7 +133,7 @@ Clear them via Settings panel buttons or `Disconnect`.
 
 | Action | Timeout |
 |---|---|
-| `login` | 10 min (Hashcash) |
+| `login` | 10 min |
 | `list` / `find` / `preview` | 15 min (covers the one-time tree fetch + index ingest) |
 | `download` | **no wall-clock timeout** — a stall guard aborts only after ~3 min of zero new bytes (see below) |
 
@@ -170,7 +170,7 @@ DevTools console — every line prefixed `[mega-import]`. Includes: render with 
 python -m unittest test_mega_import
 ```
 
-84 tests, all should pass. Covers MEGA base64, Hashcash threshold, parse-header, `_gencash` (rebuilds the 12 MB buffer + verifies SHA-256), session token round-trip in both `bytes` and `uint32-list` shapes, the SQLite tree index (ingest/resolve/children/collect/freshness), NFS detection, and the fsync-paced publish.
+87 tests, all should pass. Covers MEGA base64, Hashcash threshold, parse-header, `_gencash` (rebuilds the 12 MB buffer + verifies SHA-256), session token round-trip in both `bytes` and `uint32-list` shapes, the SQLite tree index (ingest/resolve/children/collect/freshness), NFS detection, and the fsync-paced publish.
 
 ## Roadmap (post-v1)
 
