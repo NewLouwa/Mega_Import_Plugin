@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.6.2 — 2026-12-25
+
+### Fixed
+- **Files with the same name no longer overwrite each other.** Imports are flattened into one folder, so `01.jpg` from two MEGA folders, or any two names without ASCII characters (`download.mp4`), ended up as a single file on disk while every row reported success. Each file now reserves its own name when it is queued; a clash gets the MEGA handle as a suffix (`01_<handle>.jpg`), which is stable across re-runs. An unrelated file already in the destination is not overwritten either.
+- **Tags, performers, studio and gallery only apply to the current import.** They were applied to everything ever imported into the destination folder. The step also waits for the scan job to end instead of a fixed 1.5 s.
+- **"Exclude images / videos" flags of existing libraries survive the auto-add.** The UI rewrote Stash's library list without having read those flags, which reset them all to off.
+- **The library list is never rewritten when it could not be read**, and a destination already inside a library path is no longer added a second time.
+- **A paused file keeps its partial past one hour.** Orphan cleanup deleted it, so resuming restarted from zero.
+- **The queue no longer hangs on a dead worker** whose PID is a zombie or was reused after a container restart (Linux).
+- **"Rename from folder" works for more than one file.** The names were dropped for multi-file imports.
+- **The background worker respects the "auto-add to library" setting** and scans only the destination, not the whole library.
+
+### Security
+- The MEGA password and session token are no longer printed to the browser console.
+
 ## v1.6.1 — 2026-06-23
 
 ### Added

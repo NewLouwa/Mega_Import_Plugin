@@ -816,5 +816,107 @@ class TestQueueStateMachine(unittest.TestCase):
         self.assertEqual(self._read().get("next_id"), 3)  # counter preserved → next batch starts at 3
 
 
+    # --- filenames: a flattened import must not overwrite its own files ----
+    def _enqueue(self, files, **args):
+        """Run action_enqueue on a fake account: files = {path: (handle, size)}."""
+        import os
+        tree = {"root": {"h": "root", "t": 2, "a": {"n": "Cloud Drive"}}}
+        for path, (handle, size) in files.items():
+            folder, name = path.strip("/").split("/")
+            tree[folder] = {"h": folder, "t": 1, "p": "root", "a": {"n": folder}}
+            tree[handle] = {"h": handle, "t": 0, "p": folder, "a": {"n": name}, "s": size}
+        db = str(Path(self.tmpdir) / "tree.sqlite")
+        with patch.dict(os.environ, {"MEGA_TREE_DB": db}):
+            self.mi._tree_ingest(tree, "sid")
+            with patch.object(self.mi, "_get_mega", return_value=MagicMock(sid="sid")), \
+                 patch.object(self.mi, "_ensure_worker", return_value=1):
+                self.mi.action_enqueue({"paths": sorted({"/" + p.split("/")[1] for p in files}),
+                                        "dest": self.tmpdir, **args})
+        return {it["handle"]: it for it in self._read()["items"]}
+
+    def test_enqueue_same_name_in_two_folders(self):
+        files = {"/a/01.jpg": ("h1", 4), "/b/01.jpg": ("h2", 4)}
+        got = self._enqueue(files)
+        self.assertEqual(got["h1"]["fname"], "01.jpg")
+        self.assertEqual(got["h2"]["fname"], "01_h2.jpg")
+        # Importing them again reuses the same names, so nothing is refetched.
+        for it in self._enqueue(files).values():
+            self.assertIn(it["fname"], ("01.jpg", "01_h2.jpg"))
+
+    def test_enqueue_non_ascii_names_stay_distinct(self):
+        got = self._enqueue({"/a/\u65e5.mp4": ("h1", 1), "/a/\u672c.mp4": ("h2", 1)})
+        self.assertEqual(len({it["fname"] for it in got.values()}), 2)
+
+    def test_enqueue_does_not_overwrite_other_file_on_disk(self):
+        (Path(self.tmpdir) / "01.jpg").write_bytes(b"something else")
+        got = self._enqueue({"/a/01.jpg": ("h1", 4)})
+        self.assertEqual(got["h1"]["fname"], "01_h1.jpg")
+
+    def test_enqueue_applies_every_rename(self):
+        got = self._enqueue({"/a/x.jpg": ("h1", 1), "/a/y.jpg": ("h2", 1)},
+                            dest_filenames={"/a/x.jpg": "a_001.jpg", "/a/y.jpg": "a_002.jpg"})
+        self.assertEqual([got["h1"]["fname"], got["h2"]["fname"]], ["a_001.jpg", "a_002.jpg"])
+
+    # --- a paused file keeps its partial however long it stays paused ------
+    def test_old_partial_kept_only_while_queued(self):
+        import os
+        with patch.dict(os.environ, {"MEGA_PARTIALS_DIR": self.tmpdir, "MEGA_STAGING_DIR": self.tmpdir + "/s"}):
+            for h in ("paused", "orphan"):
+                p = self.mi._partial_path(h); p.write_bytes(b"x"); os.utime(p, (1, 1))
+            self._write([{"id": "1", "status": "paused", "handle": "paused"}])
+            self.mi.action_temp_progress({})
+            self.mi._prune_orphans()
+            self.assertTrue(self.mi._partial_path("paused").exists())
+            self.assertFalse(self.mi._partial_path("orphan").exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs /proc")
+    def test_pid_of_another_program_or_zombie_is_not_a_worker(self):
+        import subprocess, time
+        proc = subprocess.Popen(["sleep", "30"])
+        try:
+            self.assertFalse(self.mi._pid_alive(proc.pid))
+        finally:
+            proc.kill(); proc.wait()
+        zombie = subprocess.Popen([sys.executable, "-c", "pass", "mega_import"])
+        time.sleep(0.5)  # exited, not reaped yet
+        self.assertFalse(self.mi._pid_alive(zombie.pid))
+        zombie.wait()
+
+
+class PostImportTests(unittest.TestCase):
+    """_post_import rewrites Stash's list of library paths: be careful with it."""
+
+    def _run(self, stashes, dests, add=None, fail=False):
+        import mega_import
+        calls = []
+
+        def gql(_sc, query, variables=None):
+            calls.append((query, variables))
+            if fail:
+                raise RuntimeError("Stash GraphQL error")
+            return {"data": {"configuration": {"general": {"stashes": stashes}}}}
+        with patch.object(mega_import, "_gql", gql):
+            mega_import._post_import({"Port": 9999}, dests, add)
+        return calls
+
+    def test_unreadable_config_never_writes(self):
+        self.assertEqual(len(self._run([], {"/data/mega"}, fail=True)), 1)
+
+    def test_scans_only_the_destination(self):
+        query, variables = self._run([{"path": "/data"}], {"/data/mega"})[-1]
+        self.assertIn("metadataScan", query)
+        self.assertEqual(variables, {"i": {"paths": ["/data/mega"]}})
+
+    def test_covered_or_opted_out_dest_is_not_added(self):
+        self.assertEqual(len(self._run([{"path": "/data"}], {"/data/mega"})), 2)
+        self.assertEqual(len(self._run([{"path": "/data"}], {"/other"}, add=set())), 2)
+
+    def test_adding_keeps_existing_paths_and_flags(self):
+        calls = self._run([{"path": "/data", "excludeImage": True, "excludeVideo": False}], {"/database"})
+        self.assertEqual(calls[1][1]["i"]["stashes"], [
+            {"path": "/data", "excludeImage": True, "excludeVideo": False},
+            {"path": "/database", "excludeImage": False, "excludeVideo": False}])
+
+
 if __name__ == "__main__":
     unittest.main()

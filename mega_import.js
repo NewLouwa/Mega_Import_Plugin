@@ -294,8 +294,9 @@
   const BULK_SCENE_UPDATE = gql`mutation MegaImport_BulkSceneUpdate($input: BulkSceneUpdateInput!) { bulkSceneUpdate(input: $input) { id } }`;
   const GALLERY_CREATE = gql`mutation MegaImport_GalleryCreate($input: GalleryCreateInput!) { galleryCreate(input: $input) { id title } }`;
   const ADD_GALLERY_IMAGES = gql`mutation MegaImport_AddGalleryImages($gallery_id: ID!, $image_ids: [ID!]!) { addGalleryImages(input: { gallery_id: $gallery_id, image_ids: $image_ids }) }`;
+  const FIND_JOB = gql`query MegaImport_FindJob($id: ID!) { findJob(input: { id: $id }) { id status } }`;
   const QUERY_CONFIG = gql`
-    query MegaImport_Config { configuration { general { stashes { path } } } }
+    query MegaImport_Config { configuration { general { stashes { path excludeImage excludeVideo } } } }
   `;
   const CONFIGURE_GENERAL = gql`
     mutation MegaImport_Configure($input: ConfigGeneralInput!) {
@@ -328,6 +329,16 @@
   //   isLoggedIn() / getSession() -> sync accessors
   //   onSessionChange(cb) -> subscribe; returns unsubscribe fn
   //   _setApolloClient(client) -> wired by ApolloCapture component on mount
+  // Copy of a request/response that is safe to log: the password and the session
+  // token both give full access to the MEGA account.
+  const SECRET_KEYS = ["password", "session_token", "sessionToken"];
+  const redact = (obj) => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
+    const out = { ...obj };
+    SECRET_KEYS.forEach(k => { if (out[k]) out[k] = "[redacted]"; });
+    return out;
+  };
+
   const MegaApiClient = {
     _session: null,
     _listeners: new Set(),
@@ -437,7 +448,7 @@
         throw new Error("Apollo client not initialized — plugin not fully loaded");
       }
       const argsMap = Object.assign({ action }, args || {});
-      console.log(`[mega-import] _runTask → action=${action}`, argsMap);
+      console.log(`[mega-import] _runTask → action=${action}`, redact(argsMap));
       const t0 = Date.now();
 
       // opts.timeoutMs overrides the per-action default; <= 0 disables the
@@ -459,7 +470,7 @@
       try {
         const resp = await Promise.race(racers);
         const result = resp && resp.data && resp.data.runPluginOperation;
-        console.log(`[mega-import] _runTask ← action=${action} in ${Date.now() - t0}ms`, result);
+        console.log(`[mega-import] _runTask ← action=${action} in ${Date.now() - t0}ms`, redact(result));
         return result;
       } catch (e) {
         // GraphQL errors from Python's {"error": "..."} land here.
@@ -593,9 +604,23 @@
       return resolved;
     },
 
+    // Resolve when a Stash job is over (finished jobs drop out of the queue, so
+    // findJob then returns null). Gives up after 30 min.
+    async _waitForJob(id) {
+      const deadline = Date.now() + 30 * 60 * 1000;
+      while (id && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 1500));
+        try {
+          const r = await this._client.query({ query: FIND_JOB, variables: { id }, fetchPolicy: "network-only" });
+          const job = r.data && r.data.findJob;
+          if (!job || ["FINISHED", "CANCELLED", "FAILED"].includes(job.status)) return;
+        } catch (e) { logError("findJob", e, { id }); return; }
+      }
+    },
+
     // After scan completes, find the just-imported items by path and apply
     // tags/performers/studio + optionally create a gallery.
-    async applyPostImportMetadata({ destPath, tags, performers, studio, galleryTitle, makeGallery }) {
+    async applyPostImportMetadata({ destPath, savedFiles, scanJob, tags, performers, studio, galleryTitle, makeGallery }) {
       const summary = { tags: [], performers: [], studio: null, gallery: null, taggedImages: 0, taggedScenes: 0, errors: [] };
 
       const tagIds = (await this._resolveOrCreate(tags || [], FIND_TAGS, "tags", TAG_CREATE)).map(x => x.id);
@@ -609,18 +634,24 @@
       }
       summary.studio = studioId;
 
-      // Find imported items by path-includes filter.  Wait briefly so the
-      // metadataScan job has a head-start on inserting rows.
-      await new Promise(r => setTimeout(r, 1500));
+      // The rows only exist once the scan has run.
+      await this._waitForJob(scanJob);
+
+      // The path filter returns everything ever imported into this folder, so
+      // keep only the files of THIS import; otherwise its tags and studio would
+      // be applied to all the earlier ones too.
+      const norm = (p) => String(p || "").replace(/[\\/]+/g, "/");
+      const mine = new Set((savedFiles || []).map(f => norm(destPath + "/" + f)));
+      const isMine = (o) => (o.files || []).some(f => mine.has(norm(f.path)));
       let imageIds = [];
       let sceneIds = [];
       try {
         const ir = await this._client.query({ query: FIND_IMAGES_BY_PATH, variables: { path: destPath }, fetchPolicy: "network-only" });
-        imageIds = ((ir.data.findImages && ir.data.findImages.images) || []).map(i => i.id);
+        imageIds = ((ir.data.findImages && ir.data.findImages.images) || []).filter(isMine).map(i => i.id);
       } catch (e) { logError("findImages", e); summary.errors.push("find images: " + (e.message || e)); }
       try {
         const sr = await this._client.query({ query: FIND_SCENES_BY_PATH, variables: { path: destPath }, fetchPolicy: "network-only" });
-        sceneIds = ((sr.data.findScenes && sr.data.findScenes.scenes) || []).map(s => s.id);
+        sceneIds = ((sr.data.findScenes && sr.data.findScenes.scenes) || []).filter(isMine).map(s => s.id);
       } catch (e) { logError("findScenes", e); summary.errors.push("find scenes: " + (e.message || e)); }
 
       const updateInput = {};
@@ -684,8 +715,12 @@
     async ensureInLibrary(path) {
       try {
         const cfg = await this._client.query({ query: QUERY_CONFIG, fetchPolicy: "network-only" });
-        const stashes = (cfg && cfg.data && cfg.data.configuration && cfg.data.configuration.general && cfg.data.configuration.general.stashes) || [];
-        const already = stashes.some(s => s && s.path === path);
+        const general = cfg && cfg.data && cfg.data.configuration && cfg.data.configuration.general;
+        // configureGeneral replaces the whole list: never write without having read it.
+        if (!general) throw new Error("could not read Stash library paths");
+        const stashes = general.stashes || [];
+        const norm = (p) => String(p || "").replace(/[\\/]+/g, "/").replace(/\/$/, "") + "/";
+        const already = stashes.some(s => s && norm(path).startsWith(norm(s.path)));
         if (already) {
           console.log(`[mega-import] ${path} already in Stash library paths (${stashes.length} total)`);
           return { added: false, alreadyPresent: true };
@@ -724,6 +759,10 @@
       const enqArgs = { paths: pathList };
       if (destOverride) enqArgs.dest = destOverride;
       if (single) enqArgs.dest_filename = paths[0].destFilename;
+      const renames = {};
+      paths.forEach(p => { if (p && p.destFilename) renames[p.path] = p.destFilename; });
+      if (Object.keys(renames).length) enqArgs.dest_filenames = renames;
+      enqArgs.add_library = options.autoAddToLibrary !== false;
 
       const enq = await this._runTask("enqueue", enqArgs);
       const ids = (enq && enq.ids) || [];
@@ -804,12 +843,14 @@
       // Trigger Stash to scan the destination so imported files appear in the
       // library. Done once at the end, not per-file, to avoid scan thrash.
       let scanError = null;
+      let scanJob = null;
       if (ok.length > 0 && resolvedDest) {
         try {
-          await this._client.mutate({
+          const sr = await this._client.mutate({
             mutation: METADATA_SCAN,
             variables: { input: { paths: [resolvedDest] } },
           });
+          scanJob = sr && sr.data && sr.data.metadataScan;
         } catch (e) {
           logError("metadataScan", e, { dest: resolvedDest });
           scanError = e.message || String(e);
@@ -869,6 +910,8 @@
         imported: ok.length,
         dest: resolvedDest,
         scanError,
+        scanJob,
+        savedFiles: ok.map(i => i.saved_as).filter(Boolean),
         libraryAdded,
         libraryError,
         autoTagJob,
@@ -1352,8 +1395,6 @@
   // listing/import. Redirects to / and pops the login modal if not authenticated.
   const MegaBrowserPage = () => {
     const session = useSession();
-    console.log("[mega-import] MegaBrowserPage render — session=", session,
-      "localStorage=", (typeof localStorage !== "undefined" ? localStorage.getItem(SESSION_STORAGE_KEY) : null));
     const [files, setFiles] = React.useState([]);
     const [currentPath, setCurrentPath] = React.useState("/");
     const [selectedItems, setSelectedItems] = React.useState([]);
@@ -1769,6 +1810,8 @@
           try {
             const meta = await MegaApiClient.applyPostImportMetadata({
               destPath: r.dest,
+              savedFiles: r.savedFiles,
+              scanJob: r.scanJob,
               tags: postActions.tags,
               performers: postActions.performers,
               studio: postActions.studio,

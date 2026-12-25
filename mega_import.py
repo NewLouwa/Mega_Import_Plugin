@@ -1052,6 +1052,39 @@ def _slugify_filename(name):
     return out
 
 
+def _unique_filename(raw_name, handle, size, dest_path, claims):
+    """Slugified filename that can't clobber a DIFFERENT file in dest_path.
+
+    Imports are flattened into one folder and slugs drop non-ASCII characters,
+    so distinct MEGA files often want the same name ("01.jpg" in two folders,
+    any all-emoji name -> "download.mp4").  The second one gets its MEGA handle
+    appended, which stays stable when the same import is re-run.
+
+    `claims` maps lowercased name -> handle for names already taken by this
+    import or by the queue; the chosen name is added to it.  A file on disk
+    with the expected size is taken to be this file already downloaded.
+    """
+    fname = _slugify_filename(raw_name)
+
+    def _free(name):
+        owner = claims.get(name.lower())
+        if owner is not None:
+            return owner == handle
+        try:
+            return size is None or (dest_path / name).stat().st_size == size
+        except OSError:
+            return True  # not on disk
+
+    if not _free(fname):
+        stem, dot, ext = fname.rpartition(".")
+        if not dot:
+            stem, ext = fname, ""
+        tail = f"_{handle}" + (f".{ext}" if ext else "")
+        fname = stem[:max(1, 200 - len(tail))] + tail
+    claims[fname.lower()] = handle
+    return fname
+
+
 def _rescue_mac_tempfile(target_file, expected_size):
     """Rescue a download that failed mega.py's buggy MAC check.
 
@@ -1496,6 +1529,7 @@ def action_download(args):
     m = _get_mega()
     conn = _get_tree(m)
     items = []
+    claims = {}
     try:
         for remote in paths:
             if not remote.startswith("/"):
@@ -1522,11 +1556,9 @@ def action_download(args):
                 # Caller-supplied name wins (the "rename from folder" toggle in
                 # the preview modal). Single-file calls only — for recursive
                 # folder downloads the override doesn't make sense.
-                if forced_name and len(paths) == 1 and not is_folder:
-                    fname = _slugify_filename(forced_name)
-                else:
-                    fname = _slugify_filename(raw_fname)
+                wanted = forced_name if (forced_name and len(paths) == 1 and not is_folder) else raw_fname
                 expected_size = fr["size"]
+                fname = _unique_filename(wanted, file_nid, expected_size, dest_path, claims)
                 target_file = dest_path / fname
                 # Backpressure: don't let parallel downloads outrun the publisher.
                 if staging_dir is not None:
@@ -1625,6 +1657,18 @@ def _prune_terminal(q, keep_recent=30, max_age=86400):
     return before - len(q["items"])
 
 
+def _resumable_handles(error_max_age=86400):
+    """Handles whose partial blob a queued item may still resume from: anything
+    unfinished (paused included), plus failures from the last day."""
+    keep = set()
+    for it in _load_queue().get("items", []):
+        st = it.get("status")
+        if st in ("pending", "downloading", "paused") or (
+                st == "error" and _now() - (it.get("finished_at") or 0) < error_max_age):
+            keep.add(_partial_path(it.get("handle")).stem)
+    return keep
+
+
 def _prune_orphans(max_age=3600):
     """Delete megapy_* temp files and staging-dir leftovers older than max_age
     (orphans from downloads that died).  An ACTIVE download keeps rewriting its
@@ -1639,7 +1683,8 @@ def _prune_orphans(max_age=3600):
         paths += [str(p) for p in stg.glob("*") if p.name != ".publish.lock"]
     pdir = _partials_dir()  # resumable-download partial blobs
     if pdir.exists():
-        paths += [str(p) for p in pdir.glob("*.part")]
+        keep = _resumable_handles()
+        paths += [str(p) for p in pdir.glob("*.part") if p.stem not in keep]
     for p in paths:
         try:
             pp = Path(p)
@@ -1667,6 +1712,19 @@ def _pid_alive(pid):
             k.CloseHandle(h)
             return code.value == 259  # STILL_ACTIVE
         os.kill(pid, 0)
+        if sys.platform.startswith("linux"):
+            # A bare signal-0 check is fooled by zombies (nothing reaps the
+            # worker in a container without an init) and by PID reuse after a
+            # container restart, either of which would block the queue forever.
+            proc = Path("/proc") / str(pid)
+            try:
+                if (proc / "stat").read_text().rpartition(")")[2].split()[0] == "Z":
+                    return False
+                return b"mega_import" in (proc / "cmdline").read_bytes()
+            except FileNotFoundError:
+                return False
+            except (OSError, IndexError):
+                pass  # /proc unavailable: trust signal 0
         return True
     except Exception:
         return False
@@ -1710,6 +1768,10 @@ def action_enqueue(args):
     paths = args.get("paths") or []
     dest = args.get("dest") or DEFAULT_DEST
     forced_name = args.get("dest_filename")
+    # {remote path: filename} - the preview modal's "rename from folder" option.
+    renames = args.get("dest_filenames") or {}
+    # Mirrors the UI's "auto-add to library" setting for the detached worker.
+    add_library = args.get("add_library") is not False
     dest_abs = str(Path(dest).expanduser().resolve())
 
     m = _get_mega()
@@ -1735,7 +1797,8 @@ def action_enqueue(args):
             for fh, fp, sz in files:
                 new_items.append({
                     "handle": fh, "path": fp, "size": sz, "dest": dest_abs,
-                    "dest_filename": forced_name if single else None,
+                    "dest_filename": (forced_name if single else None) or renames.get(fp),
+                    "add_library": add_library,
                     "status": "pending", "error": None, "saved_as": None, "added_at": _now(),
                 })
     finally:
@@ -1748,6 +1811,17 @@ def action_enqueue(args):
         # the list, so len-based ids could collide with a still-referenced row
         # from an earlier same-second batch and the UI (which merges rows by id)
         # would update the wrong file.
+        # Reserve a distinct filename per file, against this batch and whatever
+        # is already queued for the same destination.  Sorted so that re-running
+        # the same import hands out the same names.
+        claims = {
+            it["fname"].lower(): it.get("handle") for it in q["items"]
+            if it.get("fname") and it.get("dest") == dest_abs and it.get("status") != "cancelled"
+        }
+        for it in sorted(new_items, key=lambda i: (i["path"], i["handle"])):
+            it["fname"] = _unique_filename(
+                it["dest_filename"] or it["path"].rsplit("/", 1)[-1],
+                it["handle"], it["size"], Path(dest_abs), claims)
         nxt = int(q.get("next_id") or 0)
         stamp = int(_now())
         for it in new_items:
@@ -1942,7 +2016,8 @@ def _worker_download(m, conn, item, stop_check=None):
         return {"status": "error", "error": "file no longer in tree index"}
     file_node = json.loads(row["node_json"])
     raw = (file_node.get("a") or {}).get("n", "download")
-    fname = _slugify_filename(item.get("dest_filename") or raw)
+    # "fname" is reserved at enqueue; older queue entries don't have it.
+    fname = item.get("fname") or _slugify_filename(item.get("dest_filename") or raw)
     target = dest_path / fname
     if staging_dir is not None:
         _await_staging_capacity(staging_dir)
@@ -1961,23 +2036,43 @@ def _gql(server_connection, query, variables=None):
     if sk.get("Name"):
         cookies[sk["Name"]] = sk.get("Value", "")
     r = requests.post(url, json={"query": query, "variables": variables or {}}, cookies=cookies, timeout=120)
-    return r.json()
+    r.raise_for_status()
+    body = r.json()
+    if body.get("errors"):
+        raise RuntimeError(f"Stash GraphQL error: {str(body['errors'])[:300]}")
+    return body
 
 
-def _post_import(server_connection, dests):
+def _path_covered(path, roots):
+    """True if `path` is one of `roots` or sits below one of them."""
+    p = os.path.normcase(os.path.normpath(path))
+    for root in roots:
+        base = os.path.normcase(os.path.normpath(root))
+        if p == base or p.startswith(base.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def _post_import(server_connection, dests, add_dests=None):
     """After the queue drains: register each dest as a library path and trigger
     a scan — via Stash's GraphQL using the session from server_connection — so
-    imports appear without the UI doing anything."""
+    imports appear without the UI doing anything.
+
+    Only `add_dests` (default: all of `dests`) may be added as library paths,
+    and only `dests` are scanned, not the whole library."""
     if not server_connection or not dests:
         return
     try:
         cfg = _gql(server_connection, "{configuration{general{stashes{path excludeImage excludeVideo}}}}")
-        stashes = (((cfg or {}).get("data") or {}).get("configuration") or {}).get("general", {}).get("stashes", []) or []
+        # configureGeneral REPLACES the list of library paths, so a config we
+        # failed to read must stop here rather than count as "no paths yet".
+        stashes = cfg["data"]["configuration"]["general"]["stashes"] or []
     except Exception as e:
         print(f"[mega-import] post-import: cannot read config: {e}", file=sys.stderr)
         return
     have = {s["path"] for s in stashes}
-    to_add = [d for d in dests if d not in have]
+    to_add = [d for d in sorted(dests if add_dests is None else add_dests)
+              if not _path_covered(d, have)]
     if to_add:
         newst = [{"path": s["path"], "excludeImage": s.get("excludeImage", False),
                   "excludeVideo": s.get("excludeVideo", False)} for s in stashes]
@@ -1986,7 +2081,8 @@ def _post_import(server_connection, dests):
              "mutation($i:ConfigGeneralInput!){configureGeneral(input:$i){stashes{path}}}",
              {"i": {"stashes": newst}})
         print(f"[mega-import] post-import: added to library: {to_add}", file=sys.stderr)
-    _gql(server_connection, "mutation{metadataScan(input:{})}")
+    _gql(server_connection, "mutation($i:ScanMetadataInput!){metadataScan(input:$i)}",
+         {"i": {"paths": sorted(dests)}})
     print("[mega-import] post-import: scan triggered", file=sys.stderr)
 
 
@@ -2038,7 +2134,7 @@ def _worker_loop(server_connection):
             _save_queue(q)
         return
 
-    dests = set()
+    dests, add_dests = set(), set()
     try:
         while True:
             with _publish_lock(_queue_lock_dir()):
@@ -2082,8 +2178,10 @@ def _worker_loop(server_connection):
                 _delete_partial(item.get("handle"))
             except Exception as e:
                 res = {"status": "error", "error": f"{type(e).__name__}: {str(e)[:400]}"}
-            if res is not None:
+            if res is not None and res.get("status") == "ok":
                 dests.add(item["dest"])
+                if item.get("add_library") is not False:
+                    add_dests.add(item["dest"])
             with _publish_lock(_queue_lock_dir()):
                 q = _load_queue()
                 for it in q["items"]:
@@ -2102,7 +2200,7 @@ def _worker_loop(server_connection):
             pass
 
     try:
-        _post_import(server_connection, dests)
+        _post_import(server_connection, dests, add_dests)
     except Exception as e:
         print(f"[mega-import] post-import failed: {e}", file=sys.stderr)
     print("[mega-import] worker finished", file=sys.stderr)
@@ -2124,6 +2222,7 @@ def action_temp_progress(args):
     pruned = 0
     candidates = [(p, None) for p in glob.glob(str(Path(tmp_dir) / "megapy_*"))]
     pdir = _partials_dir()
+    keep = _resumable_handles()
     if pdir.exists():
         candidates += [(str(p), p.stem) for p in pdir.glob("*.part")]  # stem = handle
     for path, handle in candidates:
@@ -2131,7 +2230,7 @@ def action_temp_progress(args):
             st = Path(path).stat()
         except OSError:
             continue
-        if st.st_mtime < cutoff_orphan:
+        if st.st_mtime < cutoff_orphan and handle not in keep:
             try:
                 Path(path).unlink()
                 pruned += 1
