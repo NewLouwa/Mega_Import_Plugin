@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.9.1 — 2026-12-26
+
+### Fixed
+- A MEGA folder or file with a `/` in its name (`Ann/Bea`) was saved as `Bea`. It is now `Ann_Bea`. Folders imported before keep their name.
+
 ## v1.9.0 — 2026-12-25
 
 ### Added

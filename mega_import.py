@@ -1466,14 +1466,27 @@ def _split_root(file_path, roots):
     return root, [_safe_dirname(p) for p in inside if p]
 
 
+def _names_below(conn, handle, root_handle):
+    """MEGA names of the folders between `root_handle` and the file `handle`.
+    None if the file is elsewhere.  Unlike a path, this is safe with names that
+    contain a "/"."""
+    get = lambda h: conn.execute("SELECT name, parent FROM nodes WHERE handle=?", (h,)).fetchone()
+    names, row = [], get(handle)
+    while row and row["parent"] != root_handle:
+        row = get(row["parent"]) if row["parent"] and len(names) < 1000 else None
+        if row:
+            names.append(row["name"])
+    return names[::-1] if row else None
+
+
 # In the destination itself, so it survives restarts and plugin updates.
 _FOLDER_MAP = ".mega_import_folders.json"
 
 
-def _reserve_folders(dest, wanted):
+def _reserve_folders(dest, wanted, names=None):
     """Local folder name for each imported MEGA folder: {path: name}.
 
-    `wanted` is {MEGA path: folder handle}.  Two different folders with the same
+    `wanted` is {MEGA path: folder handle}, `names` {folder handle: MEGA name}.  Two different folders with the same
     name must not be mixed, so the second becomes "Name (2)", while importing
     the same folder again has to land in the same place.  That needs a record:
     {local name: handle}, kept in the destination.
@@ -1490,7 +1503,7 @@ def _reserve_folders(dest, wanted):
     for remote, handle in sorted(wanted.items()):
         name = by_handle.get(handle)
         if name is None:
-            base = name = _safe_dirname(remote.rsplit("/", 1)[-1])
+            base = name = _safe_dirname((names or {}).get(handle) or remote.rsplit("/", 1)[-1])
             n = 2
             while name.casefold() in taken:
                 name = f"{base} ({n})"
@@ -2343,7 +2356,7 @@ def action_enqueue(args):
 
     m = _get_mega()
     conn = _get_tree(m)
-    new_items, errors, seen, root_handles = [], [], set(), {}
+    new_items, errors, seen, root_handles, real_names = [], [], set(), {}, {}
     try:
         for remote in paths:
             if not remote.startswith("/"):
@@ -2370,6 +2383,12 @@ def action_enqueue(args):
                 root, sub = _split_root(fp, roots)
                 if root and root not in root_handles:
                     root_handles[root] = _db_resolve(conn, root)[0]
+                    real_names.update(conn.execute(
+                        "SELECT handle, name FROM nodes WHERE handle=?", (root_handles[root],)).fetchall())
+                below = _names_below(conn, fh, root_handles[root]) if root else None
+                if below is not None:
+                    sub = [_safe_dirname(n) for n in below]
+                real_names.update(conn.execute("SELECT handle, name FROM nodes WHERE handle=?", (fh,)).fetchall())
                 new_items.append({
                     "handle": fh, "path": fp, "size": sz,
                     "dest": dest_abs, "folder": (root, sub),
@@ -2392,7 +2411,7 @@ def action_enqueue(args):
         # Reserve a distinct filename per file, against this batch and whatever
         # is already queued for the same destination.  Sorted so that re-running
         # the same import hands out the same names.
-        names = _reserve_folders(dest_abs, root_handles) if root_handles else {}
+        names = _reserve_folders(dest_abs, root_handles, real_names) if root_handles else {}
         for it in new_items:
             root, sub = it.pop("folder")
             if root:
@@ -2404,7 +2423,7 @@ def action_enqueue(args):
                 claims.setdefault(it.get("dest"), {})[it["fname"].lower()] = it.get("handle")
         for it in sorted(new_items, key=lambda i: (i["path"], i["handle"])):
             it["fname"] = _unique_filename(
-                it["dest_filename"] or it["path"].rsplit("/", 1)[-1],
+                it["dest_filename"] or real_names.get(it["handle"]) or it["path"].rsplit("/", 1)[-1],
                 it["handle"], it["size"], Path(it["dest"]), claims.setdefault(it["dest"], {}))
         # Refuse now rather than fill the disk hours later.  Files already there
         # cost nothing; those still waiting in the queue do.

@@ -1247,6 +1247,18 @@ class TestQueueStateMachine(unittest.TestCase):
         self._write([])  # a later import, on its own
         self.assertEqual(self._places(b, folder_roots=["/b/trip"]), {"h2": "trip (2)"})
 
+    def test_names_with_a_slash_are_kept_whole(self):
+        real = self.mi._tree_ingest
+
+        def renamed(tree, sid, *a):
+            for n in tree.values():
+                n["a"]["n"] = n["a"]["n"].replace("#", "/")
+            return real(tree, sid, *a)
+        with patch.object(self.mi, "_tree_ingest", side_effect=renamed):
+            got = self._enqueue({"/a/Ann#Bea/d#1/p#q.jpg": ("h1", 4)}, paths=["/a/Ann/Bea"], folder_roots=["/a/Ann/Bea"])
+        self.assertEqual((got["h1"]["dest"], got["h1"]["fname"]),
+                         (str(Path(self.tmpdir).resolve() / "Ann_Bea" / "d_1"), "p_q.jpg"))
+
     def test_folder_names_cannot_leave_the_destination(self):
         for bad in ("..", ".", "...", "", "/", "a/../..", "\x00", " . "):
             name = self.mi._safe_dirname(bad)
