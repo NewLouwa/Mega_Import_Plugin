@@ -26,7 +26,7 @@
   const SESSION_STORAGE_KEY = "mega-import:session"; // persisted in localStorage (survives restarts)
   const SETTINGS_STORAGE_KEY = "mega-import:settings";
   const HISTORY_STORAGE_KEY = "mega-import:history";
-  const PATH_CACHE_KEY = "mega-import:path-cache";
+  const PATH_CACHE_KEY = "mega-import:path-cache-2";
   const PATH_CACHE_TTL = 60 * 60 * 1000; // 1h since last use
   const HISTORY_MAX_ENTRIES = 500;
   const DEFAULT_SETTINGS = {
@@ -184,12 +184,23 @@
     },
   };
 
+  // Before 1.8.1, names with emoji or accents were read with the wrong encoding.
+  // Correct the paths recorded back then, or their files would no longer be
+  // recognised as already imported.
+  const repairPath = (path) => String(path || "").split("/").map(name => {
+    if (!/[\u0080-\u00ff]/.test(name) || /[^\u0000-\u00ff]/.test(name)) return name;
+    try {
+      return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(name, c => c.charCodeAt(0)));
+    } catch (e) { return name; } // it was right
+  }).join("/");
+
   const HistoryStore = {
     _listeners: new Set(),
     read() {
       try {
         const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
-        return raw ? JSON.parse(raw) : DEFAULT_HISTORY;
+        const history = raw ? JSON.parse(raw) : DEFAULT_HISTORY;
+        return { ...history, entries: (history.entries || []).map(e => ({ ...e, path: repairPath(e.path) })) };
       } catch (e) {
         logError("history read", e);
         return DEFAULT_HISTORY;

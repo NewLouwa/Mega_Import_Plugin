@@ -172,7 +172,7 @@ DevTools console — every line prefixed `[mega-import]`. Includes: render with 
 python -m unittest test_mega_import
 ```
 
-99 tests, all should pass. Covers MEGA base64, Hashcash threshold, parse-header, `_gencash` (rebuilds the 12 MB buffer + verifies SHA-256), session token round-trip in both `bytes` and `uint32-list` shapes, the SQLite tree index (ingest/resolve/children/collect/freshness), NFS detection, and the fsync-paced publish.
+102 tests, all should pass. Covers MEGA base64, Hashcash threshold, parse-header, `_gencash` (rebuilds the 12 MB buffer + verifies SHA-256), session token round-trip in both `bytes` and `uint32-list` shapes, the SQLite tree index (ingest/resolve/children/collect/freshness), NFS detection, and the fsync-paced publish.
 
 ## Roadmap (post-v1)
 

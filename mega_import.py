@@ -524,6 +524,74 @@ CREATE INDEX idx_path ON nodes(path);
 """
 
 
+def _read_attr(attr, key):
+    """mega.py's decrypt_attr, but reading names as the UTF-8 they are.
+
+    mega.py reads them as latin-1, so every emoji or accent came out as several
+    wrong characters ("\u00f0\u0178\u02dc..." style)."""
+    from mega.crypto import a32_to_str, aes_cbc_decrypt
+    raw = aes_cbc_decrypt(attr, a32_to_str(key)).rstrip(b"\0")
+    if raw[:6] != b'MEGA{"':
+        return False
+    try:
+        return json.loads(raw[4:].decode("utf-8"))
+    except UnicodeDecodeError:
+        return json.loads(raw[4:].decode("latin-1"))
+
+
+def _fix_mega_names():
+    """Make mega.py itself use _read_attr."""
+    import mega.mega
+    mega.mega.decrypt_attr = _read_attr
+
+
+def _repair_name(name):
+    """Undo mega.py's latin-1 reading of a name.  A name that was right does not
+    survive the round trip and is returned as it is."""
+    if name.isascii():
+        return name
+    try:
+        return name.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        return name
+
+
+def _repair_path(path):
+    return "/".join(map(_repair_name, path.split("/")))
+
+
+def _fold(name):
+    """Form used by the search: "telegram" also finds it in styled letters."""
+    import unicodedata
+    return name.lower() if name.isascii() else unicodedata.normalize("NFKC", name).lower()
+
+
+def _tree_repair_names():
+    """Correct an index made before 1.8.1 in place, instead of a full read, and
+    the paths shown for what is in the queue."""
+    conn = _tree_conn()
+    try:
+        fixes = []
+        for h, name, lower, path in conn.execute("SELECT handle, name, name_lower, path FROM nodes"):
+            if path.isascii() and name.isascii():
+                continue
+            new = (_repair_name(name), _fold(_repair_name(name)), _repair_path(path))
+            if new != (name, lower, path):
+                fixes.append((*new, h))
+        with conn:
+            conn.executemany("UPDATE nodes SET name=?, name_lower=?, path=? WHERE handle=?", fixes)
+            conn.execute("INSERT OR REPLACE INTO meta VALUES ('names', 'utf-8')")
+    finally:
+        conn.close()
+    with _publish_lock(_queue_lock_dir()):
+        q = _load_queue()
+        for it in q["items"]:
+            it["path"] = _repair_path(it.get("path") or "")
+        if q["items"]:
+            _save_queue(q)
+    print(f"[mega-import] names corrected in the index: {len(fixes)}", file=sys.stderr)
+
+
 def _tree_db_path():
     return Path(os.environ.get("MEGA_TREE_DB") or (Path(_tempfile.gettempdir()) / ".mega_tree.sqlite"))
 
@@ -567,11 +635,11 @@ def _tree_ingest(files, sid, extra=None):
         path = _node_path(h, files, cache)
         parent = n.get("p")
         if t == 0:
-            rows.append((h, parent, 0, name, name.lower(), n.get("s"), path,
+            rows.append((h, parent, 0, name, _fold(name), n.get("s"), path,
                          None, None, _node_json(n)))
         else:
             cc, ts = _folder_aggregates(h, files, children_idx, agg_memo)
-            rows.append((h, parent, 1, name, name.lower(), ts, path, cc, ts, _node_json(n)))
+            rows.append((h, parent, 1, name, _fold(name), ts, path, cc, ts, _node_json(n)))
 
     db = _tree_db_path()
     tmp = str(db) + ".building"
@@ -586,7 +654,7 @@ def _tree_ingest(files, sid, extra=None):
         conn.execute("INSERT OR REPLACE INTO meta VALUES ('sid', ?)", (sid or "",))
         conn.execute("INSERT OR REPLACE INTO meta VALUES ('ts', ?)", (str(_time.time()),))
         conn.execute("INSERT OR REPLACE INTO meta VALUES ('root', ?)", (root_id or "",))
-        conn.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", (extra or {}).items())
+        conn.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", {"names": "utf-8", **(extra or {})}.items())
         conn.commit()
     finally:
         conn.close()
@@ -634,6 +702,7 @@ def _tree_fetch(m, cached):
     changes later: `sn`, the server's sequence number.  `cached` lets MEGA send
     the copy it already has, as its own apps do; the changes bring it up to date.
     """
+    _fix_mega_names()
     raw = m._api_request({"a": "f", "c": 1, "r": 1, **({"ca": 1} if cached else {})})
     raw.setdefault("ok", [])
     raw.setdefault("s", [])
@@ -691,7 +760,8 @@ def _tree_apply(m, conn, meta, packets):
 
     Keeps paths and recursive folder sizes exact without touching other rows.
     """
-    from mega.crypto import base64_url_decode, decrypt_attr
+    from mega.crypto import base64_url_decode
+    _fix_mega_names()
     system = json.loads(meta["system"])
     shared = {u: {h: tuple(k) for h, k in keys.items()}
               for u, keys in json.loads(meta["shared"]).items()}
@@ -736,7 +806,7 @@ def _tree_apply(m, conn, meta, packets):
             conn.execute("UPDATE nodes SET parent=? WHERE handle=?", (parent, h))
             add_up(parent, count, size)
         path = child_path(parent, name)
-        conn.execute("UPDATE nodes SET name=?, name_lower=? WHERE handle=?", (name, name.lower(), h))
+        conn.execute("UPDATE nodes SET name=?, name_lower=? WHERE handle=?", (name, _fold(name), h))
         if path != r["path"]:
             conn.execute(_SUBTREE + "UPDATE nodes SET path = ? || substr(path, ?) "
                          "WHERE handle IN (SELECT h FROM sub)", (h, path, len(r["path"]) + 1))
@@ -766,7 +836,7 @@ def _tree_apply(m, conn, meta, packets):
             return  # undecryptable: left out, like in a full read
         file = raw["t"] == 0
         conn.execute("INSERT INTO nodes VALUES (?,?,?,?,?,?,?,?,?,?)", (
-            h, parent, raw["t"], name, name.lower(), raw.get("s") if file else 0,
+            h, parent, raw["t"], name, _fold(name), raw.get("s") if file else 0,
             child_path(parent, name), None if file else 0, None if file else 0, _node_json(node)))
         if file:
             add_up(parent, 1, raw.get("s") or 0)
@@ -798,7 +868,7 @@ def _tree_apply(m, conn, meta, packets):
             node = json.loads(r["node_json"] or "{}")
             if not node.get("k"):
                 raise _TreeReload("no key for a renamed folder")
-            attrs = decrypt_attr(base64_url_decode(p["at"]), node["k"])
+            attrs = _read_attr(base64_url_decode(p["at"]), node["k"])
             if not attrs or not attrs.get("n"):
                 raise _TreeReload("unreadable new name")
             node["a"] = attrs
@@ -852,11 +922,14 @@ def _get_tree(m):
         return _time.time() - float(meta["ts"]) if meta else float("inf")
 
     interval = _int_env("MEGA_TREE_SYNC", 300)
-    if _age(_tree_meta(m)) < interval:
+    meta = _tree_meta(m)
+    if _age(meta) < interval and meta.get("names"):
         return _tree_conn()
     lock_dir = Path(_tempfile.gettempdir()) / "mega_tree_lock"
     with _publish_lock(lock_dir):
         meta = _tree_meta(m)  # another process may have done it while we waited
+        if meta and not meta.get("names"):
+            _tree_repair_names()
         if _age(meta) < interval:
             return _tree_conn()
         ttl = _int_env("MEGA_TREE_TTL", 86400)
@@ -1238,7 +1311,7 @@ def action_find(args):
     try:
         rows = conn.execute(
             "SELECT type, name, path FROM nodes WHERE type IN (0, 1) "
-            "AND name_lower LIKE ? ESCAPE '\\'", (like.lower(),)).fetchall()
+            "AND name_lower LIKE ? ESCAPE '\\'", (_fold(like),)).fetchall()
     finally:
         conn.close()
 
@@ -1370,11 +1443,12 @@ def _slugify_filename(name):
 def _safe_dirname(name):
     """One folder name from MEGA, usable on Linux and through a Windows share.
 
-    Accents and emoji are kept.  "..", separators and hidden names cannot get
+    Accents and emoji are kept, letters from styled alphabets become ordinary
+    ones (NFKC), so that the folder can be typed.  "..", separators and hidden names cannot get
     through, so the result always stays below the import destination.
     """
     import re, unicodedata
-    name = unicodedata.normalize("NFC", str(name or ""))
+    name = unicodedata.normalize("NFKC", str(name or ""))
     name = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]+', "_", name).strip().lstrip(".")
     # Most filesystems allow 255 bytes per name; cut without splitting a character.
     name = name.encode("utf-8", "ignore")[:200].decode("utf-8", "ignore").rstrip(". ")

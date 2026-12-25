@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.8.1 — 2026-12-25
+
+### Fixed
+- **Emoji, accents and styled letters** in MEGA names were shown as strings of wrong characters: mega.py reads names as latin-1 instead of UTF-8. An existing file list is corrected in place, without reading the account again, and earlier imports are still recognised.
+- New folders on disk get ordinary letters instead of styled ones, and searching for `telegram` also finds the styled spelling.
+
+### Added
+- `tools/fix_names.py`: renames the folders and files that 1.7.0 and 1.8.0 saved under garbled names.
+
 ## v1.8.0 — 2026-12-25
 
 ### Added

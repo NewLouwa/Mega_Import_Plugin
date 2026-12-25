@@ -780,7 +780,9 @@ class FakeAccount:
         self.keys = {}
 
     def _attr(self, name, k):
-        return _mc.base64_url_encode(_mc.encrypt_attr({"n": name}, k))
+        # Real UTF-8, as MEGA's apps write it (mega.py would escape it).
+        raw = ("MEGA" + json.dumps({"n": name}, ensure_ascii=False)).encode()
+        return _mc.base64_url_encode(_mc.aes_cbc_encrypt(raw + b"\0" * (-len(raw) % 16), _mc.a32_to_str(k)))
 
     def add(self, parent, name, size=None):
         self.count += 1
@@ -891,6 +893,26 @@ class TreeChangesTests(unittest.TestCase):
                         inside = set(acc.below(h))
                         acc.move(h, rnd.choice([f for f in folders if f not in inside]), rnd.random() < .5)
                 self._check()
+
+    def test_index_with_garbled_names_is_repaired_in_place(self):
+        a = self.acc
+        f = a.add("ROOT", "\U0001d5e7\U0001d5f2\U0001d5f9 \U0001f499")
+        a.add(a.add(f, "\u00e9t\u00e9"), "\u65e5\u672c \u00a0.jpg", 5)
+        a.add("ROOT", "plain.jpg", 5)
+        with patch.object(self.mi, "_read_attr", _mc.decrypt_attr):  # as before 1.8.1
+            files, extra = self.mi._tree_fetch(self.m, False)
+            self.mi._tree_ingest(files, "sid", {**extra, "names": ""})
+        self.assertNotIn("\U0001f499", str([n["a"] for n in files.values()]))
+        got, reads = self._dump(), a.full_reads
+        self.mi._tree_ingest(*self.mi._tree_fetch(self.m, False)[:1], "sid", extra)
+        want = self._dump()
+        for rows in (got, want):
+            for r in rows.values():
+                r.pop("node_json")
+        self.assertEqual((got, a.full_reads), (want, reads + 1))
+        self.assertIn("\U0001d5e7\U0001d5f2\U0001d5f9 \U0001f499", [r["name"] for r in got.values()])
+        with patch.object(self.mi, "_get_mega", return_value=self.m):
+            self.assertEqual(len(self.mi.action_find({"query": "tel"})), 1)
 
     def test_new_login_keeps_the_index(self):
         self.acc.add("ROOT", "a.jpg", 5)
@@ -1154,6 +1176,49 @@ class TestQueueStateMachine(unittest.TestCase):
             self.assertTrue(name and "/" not in name and name not in (".", ".."), (bad, name))
         self.assertEqual(self.mi._safe_dirname("\U0001f51e S01: part?"), "\U0001f51e S01_ part_")
         self.assertLessEqual(len(self.mi._safe_dirname("\U0001f51e" * 200).encode()), 200)
+
+    def test_repair_leaves_right_names_alone(self):
+        for ok in ("abc", "\u00e9t\u00e9", "caf\u00e9 \U0001f499", "\u65e5\u672c", "\u00c3"):
+            self.assertEqual(self.mi._repair_name(ok), ok)
+            self.assertEqual(self.mi._repair_path("/x/" + ok.encode().decode("latin-1") + "/" + ok), f"/x/{ok}/{ok}")
+        self.assertEqual(self.mi._safe_dirname("\U0001d5e7\U0001d5f2\U0001d5f9 \U0001f499"), "Tel \U0001f499")
+
+    def test_rename_of_garbled_imports(self):
+        sys.path.insert(0, str(Path(__file__).parent / "tools"))
+        self.addCleanup(sys.path.pop, 0)
+        import fix_names
+        good = "\U0001d5e7\U0001d5f2\U0001d5f9 \U0001f499"
+        bad = self.mi._safe_dirname(good.encode().decode("latin-1"))
+        root = Path(self.tmpdir).resolve() / "imports"
+        (root / bad / "pic").mkdir(parents=True)
+        (root / "Tel \U0001f499").mkdir()       # someone else's folder
+        (root / "Fine").mkdir()
+        for n in ("a.jpg", "22.jpg", "mine.jpg"):
+            (root / bad / "pic" / n).write_text(n)
+        (root / self.mi._FOLDER_MAP).write_text(json.dumps({bad: "F1", "Fine": "F2"}), encoding="utf-8")
+        tree = {"root": {"h": "root", "t": 2, "a": {"n": ""}}, "F1": {"h": "F1", "t": 1, "p": "root", "a": {"n": good}},
+                "F2": {"h": "F2", "t": 1, "p": "root", "a": {"n": "Fine"}},
+                "h1": {"h": "h1", "t": 0, "p": "F1", "s": 6, "a": {"n": "\U0001d5e7\U0001d5f2.jpg"}},
+                "h2": {"h": "h2", "t": 0, "p": "F1", "s": 5, "a": {"n": "a.jpg"}}}
+        item = lambda h, n: {"id": h, "handle": h, "status": "ok", "size": len(n), "fname": n, "saved_as": n,
+                             "dest_root": str(root), "scan_path": str(root / bad), "dest": str(root / bad / "pic")}
+        self._write([item("h1", "22.jpg"), item("h2", "a.jpg")])
+        with patch.dict("os.environ", {"MEGA_TREE_DB": self.tmpdir + "/t.sqlite"}):
+            self.mi._tree_ingest(tree, "sid")
+            conn = self.mi._tree_conn()
+            self.addCleanup(conn.close)
+            before = sorted(root.rglob("*"))
+            self.assertEqual(fix_names.fix(root, conn, go=False), {"folders": 1, "files": 1, "skipped": 0})
+            self.assertEqual(sorted(root.rglob("*")), before)
+            fix_names.fix(root, conn, go=True)
+            new = root / "Tel \U0001f499 (2)"
+            self.assertEqual({p.name: p.read_text() for p in (new / "pic").iterdir()},
+                             {"Te.jpg": "22.jpg", "a.jpg": "a.jpg", "mine.jpg": "mine.jpg"})
+            self.assertEqual(json.loads((root / self.mi._FOLDER_MAP).read_text(encoding="utf-8")),
+                             {"Tel \U0001f499 (2)": "F1", "Fine": "F2"})
+            q = self._read()["items"]
+            self.assertEqual([(i["dest"], i["saved_as"]) for i in q], [(str(new / "pic"), "Te.jpg"), (str(new / "pic"), "a.jpg")])
+            self.assertEqual(fix_names.fix(root, conn, go=True), {"folders": 0, "files": 0, "skipped": 0})
 
     def test_duplicate_names_in_one_folder_are_all_imported(self):
         tree_files = {"/a/x.jpg": ("h1", 1), "/a/y.jpg": ("h2", 1)}
