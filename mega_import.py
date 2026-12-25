@@ -57,6 +57,8 @@ import json
 import os
 import random
 import sys
+import threading
+import concurrent.futures as _futures
 from pathlib import Path
 
 # Vendored dependencies.  Where mega.py / pycryptodome / requests can't be
@@ -1687,6 +1689,9 @@ def _publish_lock(lock_dir):
         fh.close()
 
 
+_PUBLISH_THREAD_LOCK = threading.Lock()  # msvcrt gives up waiting after 10 s
+
+
 def _publish(src, dst, lock_dir):
     """Move staged file `src` → final `dst` without flooding the dest FS.
 
@@ -1709,7 +1714,7 @@ def _publish(src, dst, lock_dir):
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = str(dst) + ".part"
 
-    with _publish_lock(lock_dir):
+    with _PUBLISH_THREAD_LOCK, _publish_lock(lock_dir):
         written = since = 0
         t0 = _time.monotonic()
         with open(src, "rb") as fi, open(tmp, "wb") as fo:
@@ -1919,6 +1924,10 @@ def _resumable_download(m, handle, node, out_dir, fname, expected_size, stop_che
     return final
 
 
+# MEGA refuses this file: no such file, access denied, blocked by MEGA.
+_FINAL_CODES = (-9, -11, -16, "gone")
+
+
 def _download_one(m, file_nid, file_node, dest_path, fname, target_file, expected_size, file_path, staging_dir=None, stop_check=None):
     """Download a single MEGA file with file-level resume, retry/backoff, and
     (when staging_dir is given) local-staging + serialized publish to the dest.
@@ -1944,7 +1953,10 @@ def _download_one(m, file_nid, file_node, dest_path, fname, target_file, expecte
     # Where mega.py writes: a local staging dir (then we publish to the dest),
     # or straight to the dest (local-disk dest — no NFS hazard, fast path).
     fetch_dir = staging_dir if staging_dir is not None else dest_path
-    fetch_target = (staging_dir / fname) if staging_dir is not None else target_file
+    # Staged under its MEGA handle: files of different folders are staged together
+    # and often have the same name.
+    fetch_name = str(file_nid).replace("/", "_") if staging_dir is not None else fname
+    fetch_target = fetch_dir / fetch_name
 
     retries = max(1, _int_env("MEGA_DOWNLOAD_RETRIES", 3))
 
@@ -1952,8 +1964,8 @@ def _download_one(m, file_nid, file_node, dest_path, fname, target_file, expecte
         """One fetch (+ publish if staging). Raises on failure (a partial blob
         is kept so the next attempt resumes from where it stopped)."""
         # Custom resumable download (mega.py can't resume); writes the complete
-        # decrypted file to fetch_dir/fname, continuing from any kept partial.
-        _resumable_download(m, file_nid, file_node, fetch_dir, fname, expected_size, stop_check)
+        # decrypted file to fetch_dir/fetch_name, continuing from any kept partial.
+        _resumable_download(m, file_nid, file_node, fetch_dir, fetch_name, expected_size, stop_check)
         if staging_dir is not None:
             _publish(fetch_target, target_file, staging_dir)
         return None
@@ -1972,6 +1984,8 @@ def _download_one(m, file_nid, file_node, dest_path, fname, target_file, expecte
             last_err = f"ValueError: {str(e)[:400]}"
         except Exception as e:
             last_err = f"{type(e).__name__}: {str(e)[:400]}"
+            if getattr(e, "code", None) in _FINAL_CODES:
+                break  # MEGA's answer will not change
 
         if attempt < retries:
             backoff = min(2 ** (attempt - 1), 15)
@@ -1982,7 +1996,7 @@ def _download_one(m, file_nid, file_node, dest_path, fname, target_file, expecte
             )
             _time.sleep(backoff)
 
-    print(f"[mega-import] download failed path={file_path!r} after {retries} attempts: {last_err}", file=sys.stderr)
+    print(f"[mega-import] download failed path={file_path!r} after {attempt} attempt(s): {last_err}", file=sys.stderr)
     return {"path": file_path, "status": "error", "error": last_err}
 
 
@@ -2064,6 +2078,7 @@ def action_download(args):
 # polls status; closing the tab leaves the worker downloading.
 # ---------------------------------------------------------------------------
 _SERVER_CONNECTION = {}
+MAX_PARALLEL = 5  # same as MAX_CONCURRENCY in mega_import.js
 
 
 def _now():
@@ -2079,19 +2094,52 @@ def _queue_lock_dir():
     return Path(_tempfile.gettempdir()) / "mega_queue_lock"
 
 
+# The worker reads the queue all the time and a large one takes a while to parse,
+# so it keeps the last version in memory: {"sig": file signature, "q": queue}.
+# None (every other process) = always read the file.
+_QUEUE_CACHE = None
+
+
+def _queue_sig():
+    st = os.stat(_queue_file())
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
 def _load_queue():
     try:
-        return json.loads(_queue_file().read_text(encoding="utf-8"))
+        if _QUEUE_CACHE is None:
+            return json.loads(_queue_file().read_text(encoding="utf-8"))
+        # Signature first: if the file changes in between, the next call rereads it.
+        sig = _queue_sig()
+        cached = _QUEUE_CACHE.get("v")
+        if cached and cached[0] == sig:
+            return cached[1]
+        q = json.loads(_queue_file().read_text(encoding="utf-8"))
+        _QUEUE_CACHE["v"] = (sig, q)
+        return q
     except Exception:
         return {"items": [], "worker_pid": None, "active": False, "updated_at": 0}
 
 
 def _save_queue(q):
+    """Only call this while holding the queue lock."""
+    if _QUEUE_CACHE is not None:
+        _QUEUE_CACHE.pop("v", None)
     q["updated_at"] = _now()
     p = _queue_file()
     tmp = str(p) + ".tmp"
     Path(tmp).write_text(json.dumps(q), encoding="utf-8")
     os.replace(tmp, p)
+    if _QUEUE_CACHE is not None:
+        _QUEUE_CACHE["v"] = (_queue_sig(), q)
+
+
+def _parallel(value, default=3):
+    """Number of files downloaded at the same time, from 1 to MAX_PARALLEL."""
+    try:
+        return min(max(int(value), 1), MAX_PARALLEL)
+    except (TypeError, ValueError):
+        return default
 
 
 # --- worker liveness -------------------------------------------------------
@@ -2378,6 +2426,8 @@ def action_enqueue(args):
             nxt += 1
             ids.append(it["id"])
         q["next_id"] = nxt
+        if args.get("parallel") is not None:
+            q["parallel"] = _parallel(args["parallel"])
         q["items"].extend(new_items)
         _save_queue(q)
 
@@ -2495,6 +2545,7 @@ def action_queue_control(args):
     - resume: re-queue a paused/errored/cancelled item (downloads from its partial).
     - cancel: stop and DISCARD the partial.
     - retry_quota (no id): don't wait for the end of MEGA's transfer limit.
+    - parallel (no id): download `value` files at a time, from now on.
     A file mid-download is signalled via a `control` flag the worker polls; a
     pending/paused one is updated directly.
     """
@@ -2506,6 +2557,12 @@ def action_queue_control(args):
             if q.pop("quota_until", None):
                 _save_queue(q)
         return {"ok": True, "op": op}
+    if op == "parallel":
+        with _publish_lock(_queue_lock_dir()):
+            q = _load_queue()
+            q["parallel"] = _parallel(args.get("value"))
+            _save_queue(q)
+        return {"ok": True, "op": op, "parallel": q["parallel"]}
     if not item_id or op not in ("pause", "resume", "cancel"):
         raise MegaError("queue_control needs id + op in pause|resume|cancel", code="bad_args")
     with _publish_lock(_queue_lock_dir()):
@@ -2567,28 +2624,32 @@ def _wait_for_quota():
         _time.sleep(min(5, max(0.05, until - _now())))
 
 
-def _worker_download(m, conn, item, stop_check=None):
-    """Download one queued file (path → node → _download_one)."""
+def _item_row(conn, item):
+    """Line of a queued file in the tree index, or None."""
+    # Resolve by the stable MEGA handle captured at enqueue, NOT the path: paths
+    # can collide (duplicate names) and the tree index is rebuilt on a TTL, so a
+    # path lookup can pick the wrong node or spuriously 404 a still-valid file.
+    # Fall back to path only for legacy items that predate stored handles.
+    import sqlite3
+    cols = "SELECT handle, size, node_json FROM nodes WHERE "
+    try:
+        row = None
+        if item.get("handle"):
+            row = conn.execute(cols + "handle=? LIMIT 1", (item["handle"],)).fetchone()
+        return row or conn.execute(cols + "path=? AND type=0 LIMIT 1", (item["path"],)).fetchone()
+    except sqlite3.Error as e:
+        print(f"[mega-import] tree index: {e}", file=sys.stderr)
+        return None
+
+
+def _worker_download(m, row, item, stop_check=None):
+    """Download one queued file, `row` being its line in the tree index."""
     dest_path = Path(item["dest"]).expanduser().resolve()
     dest_path.mkdir(parents=True, exist_ok=True)
     staging_dir = None
     if _should_stage(dest_path):
         staging_dir = _staging_dir()
         staging_dir.mkdir(parents=True, exist_ok=True)
-    # Resolve by the stable MEGA handle captured at enqueue, NOT the path: paths
-    # can collide (duplicate names) and the tree index is rebuilt on a TTL, so a
-    # path lookup can pick the wrong node or spuriously 404 a still-valid file.
-    # Fall back to path only for legacy items that predate stored handles.
-    handle = item.get("handle")
-    row = None
-    if handle:
-        row = conn.execute(
-            "SELECT handle, size, node_json FROM nodes WHERE handle=? LIMIT 1", (handle,)
-        ).fetchone()
-    if row is None:
-        row = conn.execute(
-            "SELECT handle, size, node_json FROM nodes WHERE path=? AND type=0 LIMIT 1", (item["path"],)
-        ).fetchone()
     if not row or not row["node_json"]:
         return {"status": "error", "error": "file no longer in tree index"}
     file_node = json.loads(row["node_json"])
@@ -2673,7 +2734,98 @@ def _post_import(server_connection, dests, add_dests=None):
     print("[mega-import] post-import: scan triggered", file=sys.stderr)
 
 
+def _mega_copy(m):
+    """The same session for one more thread, with its own request numbers."""
+    import copy
+    c = copy.copy(m)
+    c.sequence_num = random.randint(0, 0xFFFFFF)
+    return c
+
+
+def _run_item(m, row, item):
+    """Download one item in a thread.  Returns the changes to its queue entry,
+    plus "quota_until" when MEGA's transfer limit was reached.  Never raises."""
+    try:
+        # The item's control flag is read between chunks (see action_queue_control).
+        return _worker_download(m, row, item, stop_check=lambda: _item_control(item["id"]))
+    except _DownloadPaused:
+        return {"status": "paused"}  # its partial is kept
+    except _QuotaReached as e:
+        print(f"[mega-import] MEGA transfer limit reached, next try in {e.wait}s", file=sys.stderr)
+        return {"status": "pending", "quota_until": _now() + e.wait}
+    except _DownloadCancelled:
+        _delete_partial(item.get("handle"))
+        return {"status": "cancelled"}
+    except Exception as e:
+        return {"status": "error", "error": f"{type(e).__name__}: {str(e)[:400]}"}
+
+
+def _record_result(q, item, res):
+    """Write what _run_item returned into the queue.  Returns the new status."""
+    res = dict(res)
+    until = res.pop("quota_until", None)
+    if until:
+        q["quota_until"] = max(until, q.get("quota_until") or 0)
+    for it in q["items"]:
+        if it.get("id") == item["id"]:
+            it.update(res)
+            if res["status"] != "pending":  # else a pause/cancel sent meanwhile stays set
+                it.pop("control", None)
+                if res["status"] != "paused":
+                    it["finished_at"] = _now()
+    return res["status"]
+
+
+def _claim_items(q, running):
+    """Pick the next files to download and mark them, given those `running`.
+    Returns (entries to start, whether a pause or cancel was applied)."""
+    limit = _parallel(q.get("parallel"))
+    if len(running) >= limit:
+        return [], False
+    started, stopped = [], False
+    # One download per MEGA file at a time: it has a single partial file.
+    busy = {it.get("handle") for it in running}
+    temp = _staging_dir()
+    temp = temp if temp.exists() else _partials_dir()
+    for it in q["items"]:
+        if it["status"] != "pending":
+            continue
+        # Honor a cancel/pause issued while the item was pending/requeued
+        # instead of clearing it and downloading anyway.
+        ctl = it.pop("control", None)
+        if ctl in ("cancel", "pause"):
+            it["status"] = "cancelled" if ctl == "cancel" else "paused"
+            if ctl == "cancel":
+                it["finished_at"] = _now()
+                if it.get("handle") not in busy:
+                    _delete_partial(it.get("handle"))
+            stopped = True
+            continue
+        if len(running) + len(started) >= limit:
+            break
+        if it.get("handle") and it["handle"] in busy:
+            continue
+        # Files that fit one by one may not fit together: wait for the others.
+        others = running + started
+        if others and _space_short(temp, sum(i.get("size") or 0 for i in others + [it])):
+            break
+        it["status"] = "downloading"
+        it["started_at"] = _now()
+        busy.add(it.get("handle"))
+        started.append(it)
+    return started, stopped
+
+
 def _worker_loop(server_connection):
+    global _QUEUE_CACHE
+    _QUEUE_CACHE = {}
+    try:
+        _worker_run(server_connection)
+    finally:
+        _QUEUE_CACHE = None
+
+
+def _worker_run(server_connection):
     print(f"[mega-import] worker started pid={os.getpid()}", file=sys.stderr)
     with _publish_lock(_queue_lock_dir()):
         q = _load_queue()
@@ -2722,76 +2874,46 @@ def _worker_loop(server_connection):
         return
 
     dests, add_dests = set(), set()
+    running = {}  # future -> item
+    pool = _futures.ThreadPoolExecutor(MAX_PARALLEL, thread_name_prefix="mega-dl")
     try:
         while True:
-            _wait_for_quota()
+            if not running:
+                _wait_for_quota()
+            done = [f for f in running if f.done()]
             with _publish_lock(_queue_lock_dir()):
                 q = _load_queue()
-                item = next((it for it in q["items"] if it["status"] == "pending"), None)
-                if item is None:
+                changed = bool(done)
+                for f in done:
+                    item = running.pop(f)
+                    if _record_result(q, item, f.result()) == "ok":
+                        # Entries queued before 1.7.0 only have "dest".
+                        dests.add(item.get("scan_path") or item["dest"])
+                        if item.get("add_library") is not False:
+                            add_dests.add(item.get("dest_root") or item["dest"])
+                started = []
+                if not q.get("quota_until"):
+                    started, stopped = _claim_items(q, list(running.values()))
+                    changed = changed or bool(started or stopped)
+                finished = not running and not started and not any(
+                    it["status"] == "pending" for it in q["items"])
+                if finished:
                     _prune_terminal(q)   # bound the queue once it's drained
+                    q.pop("quota_until", None)
                     q["active"] = False
                     q["worker_pid"] = None
+                if changed or finished:
                     _save_queue(q)
-                    break
-                # Honor a cancel/pause issued while the item was pending/requeued
-                # instead of clearing it and downloading anyway.
-                ctl = item.get("control")
-                if ctl == "cancel":
-                    item["status"] = "cancelled"
-                    item.pop("control", None)
-                    item["finished_at"] = _now()
-                    _delete_partial(item.get("handle"))
-                    _save_queue(q)
-                    continue
-                if ctl == "pause":
-                    item["status"] = "paused"
-                    item.pop("control", None)
-                    _save_queue(q)
-                    continue
-                item["status"] = "downloading"
-                item["started_at"] = _now()
-                item.pop("control", None)
-                _save_queue(q)
-            # Per-file cooperative stop: the worker polls the item's control flag
-            # between download chunks (set by action_queue_control).
-            res = None
-            stop_kind = quota_until = None
-            try:
-                res = _worker_download(m, conn, item, stop_check=lambda: _item_control(item["id"]))
-            except _DownloadPaused:
-                stop_kind = "paused"
-            except _QuotaReached as e:
-                stop_kind = "pending"  # its partial is kept
-                quota_until = _now() + e.wait
-                print(f"[mega-import] MEGA transfer limit reached, next try in {e.wait}s", file=sys.stderr)
-            except _DownloadCancelled:
-                stop_kind = "cancelled"
-                _delete_partial(item.get("handle"))
-            except Exception as e:
-                res = {"status": "error", "error": f"{type(e).__name__}: {str(e)[:400]}"}
-            if res is not None and res.get("status") == "ok":
-                # Entries queued before 1.7.0 only have "dest".
-                dests.add(item.get("scan_path") or item["dest"])
-                if item.get("add_library") is not False:
-                    add_dests.add(item.get("dest_root") or item["dest"])
-            with _publish_lock(_queue_lock_dir()):
-                q = _load_queue()
-                if quota_until:
-                    q["quota_until"] = quota_until
-                for it in q["items"]:
-                    if it.get("id") == item["id"]:
-                        if stop_kind == "pending":
-                            it["status"] = stop_kind  # a pause/cancel sent meanwhile stays set
-                            continue
-                        it.pop("control", None)
-                        if stop_kind:
-                            it["status"] = stop_kind   # paused (keep partial) / cancelled
-                        else:
-                            it.update(res)
-                            it["finished_at"] = _now()
-                _save_queue(q)
+                # Copies: the queue's own entries belong to whoever holds the lock.
+                started = [dict(it) for it in started]
+            if finished:
+                break
+            for item in started:
+                running[pool.submit(_run_item, _mega_copy(m), _item_row(conn, item), item)] = item
+            # The timeout lets files queued meanwhile, or a new setting, in.
+            _futures.wait(running, timeout=2, return_when=_futures.FIRST_COMPLETED)
     finally:
+        pool.shutdown(wait=True)
         try:
             conn.close()
         except Exception:

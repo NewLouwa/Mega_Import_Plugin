@@ -77,7 +77,6 @@ For deeper architecture (state files, browser localStorage keys, action list), s
 Tracked in [INSTALL.md § Roadmap](INSTALL.md#roadmap-post-v1). Highlights of what's still deferred:
 
 - Real per-file MEGA progress (instead of temp-file size polling)
-- Parallel downloads in the background worker (currently sequential / NFS-safe)
 - Incremental tree sync via MEGA sequence numbers (avoid the one-time full fetch)
 - LocalVisage face-recognition integration (requires Python 3.10 image)
 - Multiple MEGA accounts

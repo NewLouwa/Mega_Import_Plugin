@@ -33,10 +33,10 @@
     dest: "",
     filter: "all",
     customExts: "",
-    // Default 1: safe out-of-the-box for NFS-backed dests. The backend now
-    // serializes NFS writes regardless (local staging + paced publish), so
-    // raising this only affects download parallelism — see TECHNICAL.md.
-    concurrency: 1,
+    // Files the server downloads at the same time. Writes to a network folder
+    // stay one at a time whatever this is. Not called "concurrency" any more:
+    // browsers have an old value saved under that name, from when it did nothing.
+    parallel: 3,
     pageSize: 10,
     defaultSort: "size_asc",
     autoAddToLibrary: true,
@@ -47,7 +47,7 @@
     skipAlreadyImported: true,
     overwriteExisting: false,
   };
-  const MAX_CONCURRENCY = 5;
+  const MAX_CONCURRENCY = 5; // same as MAX_PARALLEL in mega_import.py
   // Maps a recorded import status to a human label + CSS class for the History
   // "State" column.
   const HISTORY_STATE = {
@@ -593,8 +593,8 @@
     },
 
     // Per-file download control: op = "pause" | "resume" | "cancel".
-    async queueControl(id, op) {
-      return this._runTask("queue_control", { id, op });
+    async queueControl(id, op, value) {
+      return this._runTask("queue_control", { id, op, value });
     },
 
     async queueStatus() {
@@ -737,11 +737,6 @@
       return items.map((it, idx) => Object.assign({ id: it.path || ("search#" + idx) }, it));
     },
 
-    // Chunks imports one file per backend task and runs up to `concurrency`
-    // tasks in flight at once. Calls onProgress({ completed, total, inFlight,
-    // lastResult }) as files complete. AbortSignal stops dispatching new files
-    // and waits for in-flight tasks to settle (mid-file cancel would require
-    // killing the mega-get subprocess which we don't do).
     // Idempotently add `path` to Stash's library paths so future scans (and
     // the one we trigger after import) actually pick up files there.
     // Stash's StashConfigInput REQUIRES path + excludeImage + excludeVideo;
@@ -782,9 +777,9 @@
     // Enqueue paths to the BACKEND download queue (a detached worker downloads
     // them independently of the browser — closing the tab no longer stops the
     // import, since Stash and the downloads run on the same host). We then poll
-    // queue_status to drive the progress UI. `concurrency` is currently handled
-    // server-side (sequential, NFS-safe) and ignored here.
-    async downloadFiles(paths, destOverride, onProgress, signal, concurrency, opts) {
+    // queue_status to drive the progress UI. The worker downloads `parallel`
+    // files at a time.
+    async downloadFiles(paths, destOverride, onProgress, signal, parallel, opts) {
       const options = opts || {};
       const sleep = (ms) => new Promise(r => setTimeout(r, ms));
       const pathList = paths.map(p => (typeof p === "string" ? p : p.path));
@@ -797,6 +792,7 @@
       paths.forEach(p => { if (p && p.destFilename) renames[p.path] = p.destFilename; });
       if (Object.keys(renames).length) enqArgs.dest_filenames = renames;
       if (options.folderRoots && options.folderRoots.length) enqArgs.folder_roots = options.folderRoots;
+      if (parallel) enqArgs.parallel = parallel;
       enqArgs.add_library = options.autoAddToLibrary !== false;
 
       const enq = await this._runTask("enqueue", enqArgs);
@@ -826,11 +822,11 @@
           const mine = (st.items || []).filter(it => idset.has(it.id));
           if (mine.length && !resolvedDest) resolvedDest = mine[0].dest_root || mine[0].dest;
           const active = mine.filter(it => it.status === "pending" || it.status === "downloading");
-          const downloading = mine.find(it => it.status === "downloading");
+          const downloading = mine.filter(it => it.status === "downloading");
           if (onProgress) onProgress({
             completed: mine.length - active.length, total,
-            inFlight: downloading ? 1 : 0,
-            current: downloading ? downloading.path : null,
+            inFlight: downloading.length,
+            current: downloading.length ? downloading[0].path : null,
             items: mine,            // per-file rows (id/status/handle/size) for the UI
             quotaUntil: st.quota_until,
             lastResult: null,
@@ -1801,7 +1797,7 @@
             });
           },
           controller.signal,
-          settings.concurrency,
+          settings.parallel,
           {
             folderRoots: settings.keepFolders ? folderRoots : [],
             autoAddToLibrary: settings.autoAddToLibrary,
@@ -2348,15 +2344,20 @@
               Form.Control,
               {
                 as: "select",
-                value: String(settings.concurrency),
-                onChange: (e) => setSettings({ concurrency: parseInt(e.target.value, 10) || 1 }),
+                value: String(settings.parallel),
+                onChange: (e) => {
+                  const parallel = parseInt(e.target.value, 10) || 1;
+                  setSettings({ parallel });
+                  // Applies to an import already running too.
+                  MegaApiClient.queueControl(null, "parallel", parallel).catch(err => toast.error(`${err.message || err}`));
+                },
               },
               Array.from({ length: MAX_CONCURRENCY }, (_, i) => i + 1).map(n =>
                 React.createElement("option", { key: n, value: String(n) }, n === 1 ? "1 (sequential)" : `${n} files at a time`)
               )
             ),
             React.createElement(Form.Text, { className: "text-muted" },
-              "Higher = faster on large selections; lower = gentler on bandwidth.")
+              "Files the server downloads at the same time. More is faster, above all for many small pictures. Also applies to an import already running.")
           ),
 
           // ---- Group: Browser display ----

@@ -1138,6 +1138,83 @@ class TestQueueStateMachine(unittest.TestCase):
         self.assertEqual([i["status"] for i in q["items"]], ["ok", "ok"])
         self.assertEqual((len(seen), "quota_until" in q), (3, False))
 
+    # --- several files at the same time --------------------------------------
+    def _run_worker(self, download):
+        with patch.object(self.mi, "_get_mega"), patch.object(self.mi, "_get_tree"), \
+             patch.object(self.mi, "_worker_download", download):
+            self.mi._worker_loop(None)
+        return self._read()["items"]
+
+    def test_worker_downloads_in_parallel(self):
+        import threading, time
+        lock, now, peak, twice = threading.Lock(), [], [], []
+
+        def download(m, row, item, stop_check=None):
+            with lock:
+                twice.extend(h for h in now if h == item["handle"])
+                now.append(item["handle"])
+                peak.append(len(now))
+            time.sleep(0.02)
+            with lock:
+                now.remove(item["handle"])
+            if item["id"] == "7":
+                raise ValueError("boom")
+            return {"status": "ok", "saved_as": item["id"]}
+        for limit in (1, 3):
+            peak.clear()
+            # Every MEGA file is queued twice, next to each other.
+            self._write([{"id": str(i), "status": "pending", "dest": "/d", "handle": f"h{i // 2}"} for i in range(20)])
+            self.mi.action_queue_control({"op": "parallel", "value": limit})
+            items = self._run_worker(download)
+            self.assertEqual((max(peak), twice), (limit, []))
+            self.assertEqual([i["id"] for i in items if i["status"] != "ok"], ["7"])
+            self.assertTrue(all(i["saved_as"] == i["id"] for i in items if i["status"] == "ok"))
+        self.assertIsNone(self.mi._QUEUE_CACHE)
+
+    def test_files_that_do_not_fit_together_go_one_by_one(self):
+        q = {"parallel": 4, "items": [{"id": str(i), "status": "pending", "handle": str(i), "size": 6} for i in range(3)]}
+        with patch.object(self.mi, "_free_bytes", return_value=10), patch.dict("os.environ", {"MEGA_MIN_FREE_BYTES": "1"}):
+            started, _ = self.mi._claim_items(q, [])
+            self.assertEqual([i["id"] for i in started], ["0"])
+            self.assertEqual(self.mi._claim_items(q, started), ([], False))
+
+    def test_worker_sees_changes_made_by_others(self):
+        self.addCleanup(setattr, self.mi, "_QUEUE_CACHE", None)
+        self._write([{"id": "1", "status": "downloading"}])
+        self.mi._QUEUE_CACHE = {}
+        self.assertIsNone(self.mi._item_control("1"))
+        self.assertIs(self.mi._load_queue(), self.mi._load_queue())
+        import subprocess
+        code = ("import mega_import as m; q = m._load_queue(); q['items'][0]['control'] = 'pause'; m._save_queue(q)")
+        subprocess.run([sys.executable, "-c", code], check=True, cwd=str(Path(__file__).parent))
+        self.assertEqual(self.mi._item_control("1"), "pause")
+
+    def test_staged_under_the_mega_handle(self):
+        seen = []
+
+        def fetch(m, nid, node, out, name, size, stop):
+            out.mkdir(exist_ok=True)
+            seen.append(name)
+            (out / name).write_text(nid)
+        base = Path(self.tmpdir)
+        with patch.object(self.mi, "_resumable_download", fetch):
+            for h in ("h1", "h2"):
+                self.mi._download_one(None, h, {}, base / h, "01.jpg", base / h / "01.jpg", 2, "/x", base / "stage")
+        self.assertEqual((seen, (base / "h1" / "01.jpg").read_text()), (["h1", "h2"], "h1"))
+
+    def test_refused_file_is_asked_for_once(self):
+        calls = []
+
+        class Refused(Exception):
+            code = -16
+
+        def fetch(*a):
+            calls.append(a)
+            raise Refused("EBLOCKED, User blocked")
+        with patch.object(self.mi, "_resumable_download", fetch):
+            r = self.mi._download_one(None, "h", {}, Path(self.tmpdir), "x", Path(self.tmpdir) / "x", 2, "/x")
+        self.assertEqual((r["status"], len(calls)), ("error", 1))
+
     def test_transfer_limit_try_now(self):
         self._write([{"id": "1", "status": "pending"}])
         q = self._read(); q["quota_until"] = self.mi._now() + 999

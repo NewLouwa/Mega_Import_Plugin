@@ -143,7 +143,7 @@ Downloads now run in the **background queue** (`enqueue`), and the UI polls `que
 
 ### Concurrency
 
-The background worker downloads **sequentially** (NFS-safe). The UI's `concurrency` setting (default 1, cap `MAX_CONCURRENCY = 5`) is retained for the legacy direct-download path; NFS writes are serialized server-side regardless.
+The background worker downloads several files at a time: 3 by default, 1 to 5 in Settings → "Parallel downloads". The number is stored in the queue (`parallel`), so a change applies to an import already running. Writes to a network folder are serialized whatever the number. When MEGA announces its transfer limit, no new file is started until it is over.
 
 ## Debugging
 
@@ -172,7 +172,7 @@ DevTools console — every line prefixed `[mega-import]`. Includes: render with 
 python -m unittest test_mega_import
 ```
 
-102 tests, all should pass. Covers MEGA base64, Hashcash threshold, parse-header, `_gencash` (rebuilds the 12 MB buffer + verifies SHA-256), session token round-trip in both `bytes` and `uint32-list` shapes, the SQLite tree index (ingest/resolve/children/collect/freshness), NFS detection, and the fsync-paced publish.
+107 tests, all should pass. Covers MEGA base64, Hashcash threshold, parse-header, `_gencash` (rebuilds the 12 MB buffer + verifies SHA-256), session token round-trip in both `bytes` and `uint32-list` shapes, the SQLite tree index (ingest/resolve/children/collect/freshness), NFS detection, and the fsync-paced publish.
 
 ## Roadmap (post-v1)
 
@@ -183,7 +183,6 @@ Still deferred:
 | Feature | Why not yet | Effort |
 |---|---|---|
 | **Real per-file MEGA progress** (instead of temp-file size polling) | Would require monkey-patching `mega.py.download_file` to report chunk-level progress to a status file. Current polling is good enough; tilde marker (`~`) shows when bar is estimated vs measured. | M |
-| **Parallel downloads in the background worker** | The detached worker is sequential (NFS-safe). NFS writes are already serialized via the publish lock, so the worker could run N downloads in parallel; needs per-item progress + careful backpressure. | M |
 | **Incremental tree sync** | First browse fetches the full account tree (MEGA sends it all at once). MEGA exposes a sequence number (`sn`) for deltas; persisting the index and syncing only changes would avoid the periodic full fetch. | M |
 | **Group/series creation from a folder of scenes** | UI hook is in the preview modal but the plumbing isn't wired (Stash's `Group` entity needs explicit member ordering, which we'd have to infer from filenames). | S |
 | **LocalVisage face recognition** | Requires Python 3.10 + DeepFace + ~3 GB of ML deps; the official Stash Alpine image is on Python 3.12. Workaround: rebuild Stash on a `python:3.10-slim` Debian base (the LocalVisage repo ships a Dockerfile that does exactly this). Not part of this plugin. | L (new image, downtime) |

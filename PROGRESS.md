@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.9.0 — 2026-12-25
+
+### Added
+- **Parallel downloads.** The server downloads 3 files at a time by default, 1 to 5 in Settings → "Parallel downloads". The setting did nothing since downloads moved to the background worker. It also applies to an import already running. Writes to a network folder stay one at a time.
+
+### Changed
+- The worker no longer reads the whole queue file again for every file, and rewrites it once per file instead of twice. This matters with thousands of files queued.
+- A file that MEGA refuses for good (blocked, deleted, access denied) is asked for once instead of three times.
+
+### Fixed
+- Files with the same name from different folders no longer share one temporary file.
+
 ## v1.8.1 — 2026-12-25
 
 ### Fixed
