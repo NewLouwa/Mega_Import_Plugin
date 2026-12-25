@@ -121,7 +121,7 @@ Toggle any off if you don't want it. Configure stashbox API keys under **Stash �
 
 | Cache | Where | TTL | Why |
 |---|---|---|---|
-| Full MEGA tree | `<tmp>/.mega_tree.sqlite` (server, SQLite index) | 24 h | `mega.py.get_files()` fetches the entire account tree (slow on multi-TB accounts); indexed once so each list/find/download is an indexed query, not a full re-parse |
+| Full MEGA tree | `<tmp>/.mega_tree.sqlite` (server, SQLite index) | kept, updated every 5 min | the full read fetches the entire account tree (slow on multi-TB accounts); indexed once so each list/find/download is an indexed query, not a full re-parse |
 | Per-folder listing | `localStorage` `mega-import:path-cache` (browser) | 1 h since last use | Stale-while-revalidate so navigation feels instant |
 | Session token | `/tmp/.mega_session.json` (server) | until logout | Skips the password login |
 
@@ -172,7 +172,7 @@ DevTools console — every line prefixed `[mega-import]`. Includes: render with 
 python -m unittest test_mega_import
 ```
 
-91 tests, all should pass. Covers MEGA base64, Hashcash threshold, parse-header, `_gencash` (rebuilds the 12 MB buffer + verifies SHA-256), session token round-trip in both `bytes` and `uint32-list` shapes, the SQLite tree index (ingest/resolve/children/collect/freshness), NFS detection, and the fsync-paced publish.
+99 tests, all should pass. Covers MEGA base64, Hashcash threshold, parse-header, `_gencash` (rebuilds the 12 MB buffer + verifies SHA-256), session token round-trip in both `bytes` and `uint32-list` shapes, the SQLite tree index (ingest/resolve/children/collect/freshness), NFS detection, and the fsync-paced publish.
 
 ## Roadmap (post-v1)
 
@@ -221,7 +221,7 @@ Stash → spawns Python subprocess → mega_import.py
 
 State files (in the host temp dir; `/tmp` on Linux, `%TEMP%` on Windows):
 - `.mega_session.json` — `{sid, master_key}` (uint32 list or raw bytes)
-- `.mega_tree.sqlite` — full file tree, indexed (auto-expires after 24 h)
+- `.mega_tree.sqlite` — full file tree, indexed (updated with what changed on MEGA)
 - `mega_queue.json` (+ `.worker.log`) — background download queue + worker output
 - `mega_stage/` — local staging dir for NFS-safe publish (network dests only)
 - `megapy_*` — in-flight or orphaned downloads

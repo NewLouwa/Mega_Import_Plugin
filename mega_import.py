@@ -498,8 +498,8 @@ def _get_mega():
 # re-parsed the whole multi-hundred-MB blob and re-walked all nodes just to
 # show one folder (measured ~6.7s per click on a 724k-node account).
 #
-# Instead we ingest the tree ONCE into a local SQLite file (keyed by sid, long
-# TTL) and answer each list/find/download from indexed queries that touch only
+# Instead we ingest the tree ONCE into a local SQLite file, then only ask MEGA
+# for what changed (see _get_tree), and answer each list/find/download from indexed queries that touch only
 # the rows they need — turning multi-second navigations into milliseconds.
 # Structure and sizes are plaintext in the API response; names are decrypted
 # once at ingest and stored, so search is a simple indexed LIKE.
@@ -528,33 +528,14 @@ def _tree_db_path():
     return Path(os.environ.get("MEGA_TREE_DB") or (Path(_tempfile.gettempdir()) / ".mega_tree.sqlite"))
 
 
-def _tree_fresh(sid):
-    db = _tree_db_path()
-    if not db.exists():
-        return False
-    try:
-        import sqlite3, time as _time
-        conn = sqlite3.connect(str(db))
-        try:
-            meta = {k: v for k, v in conn.execute("SELECT k, v FROM meta").fetchall()}
-        finally:
-            conn.close()
-        if meta.get("sid") != (sid or ""):
-            return False
-        ttl = _int_env("MEGA_TREE_TTL", 86400)  # 24h — refetch is expensive
-        return (_time.time() - float(meta.get("ts", "0"))) < ttl
-    except Exception:
-        return False
-
-
 def _tree_conn():
     import sqlite3
-    conn = sqlite3.connect(str(_tree_db_path()))
+    conn = sqlite3.connect(str(_tree_db_path()), timeout=60)
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def _tree_ingest(files, sid):
+def _tree_ingest(files, sid, extra=None):
     """Build the SQLite index from a mega.py files dict (one-time per refresh).
 
     Reuses the in-memory helpers (_node_path, _folder_aggregates) to compute
@@ -587,10 +568,10 @@ def _tree_ingest(files, sid):
         parent = n.get("p")
         if t == 0:
             rows.append((h, parent, 0, name, name.lower(), n.get("s"), path,
-                         None, None, json.dumps(n)))
+                         None, None, _node_json(n)))
         else:
             cc, ts = _folder_aggregates(h, files, children_idx, agg_memo)
-            rows.append((h, parent, 1, name, name.lower(), ts, path, cc, ts, None))
+            rows.append((h, parent, 1, name, name.lower(), ts, path, cc, ts, _node_json(n)))
 
     db = _tree_db_path()
     tmp = str(db) + ".building"
@@ -605,6 +586,7 @@ def _tree_ingest(files, sid):
         conn.execute("INSERT OR REPLACE INTO meta VALUES ('sid', ?)", (sid or "",))
         conn.execute("INSERT OR REPLACE INTO meta VALUES ('ts', ?)", (str(_time.time()),))
         conn.execute("INSERT OR REPLACE INTO meta VALUES ('root', ?)", (root_id or "",))
+        conn.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", (extra or {}).items())
         conn.commit()
     finally:
         conn.close()
@@ -612,31 +594,309 @@ def _tree_ingest(files, sid):
     print(f"[mega-import] tree indexed: {len(rows)} nodes -> {db}", file=sys.stderr)
 
 
-def _get_tree(m):
-    """Connection to a fresh SQLite tree index, ingesting if stale.
+class _TreeReload(Exception):
+    """The changes cannot be applied to the index: read the full tree again."""
 
-    Ingest is serialized across processes (flock) so concurrent download tasks
-    don't each re-fetch the expensive full tree."""
+
+def _tree_owner(m):
+    """Account marker that survives a new login.  (A hash of the master key,
+    which stays the same for the life of the account; the key is not stored.)"""
+    import hashlib
+    key = getattr(m, "master_key", None)
+    if not isinstance(key, (tuple, list, bytes)):
+        return ""
+    return hashlib.sha256(repr(list(key)).encode()).hexdigest()[:32]
+
+
+def _tree_meta(m):
+    """Meta of the index on disk, or {} when there is none for this account."""
+    import sqlite3
+    if not _tree_db_path().exists():
+        return {}
+    try:
+        conn = _tree_conn()
+        try:
+            meta = {r["k"]: r["v"] for r in conn.execute("SELECT k, v FROM meta")}
+        finally:
+            conn.close()
+        float(meta["ts"])
+    except (sqlite3.Error, KeyError, ValueError):
+        return {}
+    if meta.get("owner"):
+        return meta if meta["owner"] == _tree_owner(m) else {}
+    return meta if meta.get("sid") == (getattr(m, "sid", None) or "") else {}
+
+
+def _tree_fetch(m, cached):
+    """The full account tree: ({handle: node}, meta).
+
+    Same as mega.py's get_files(), which throws away what is needed to ask for
+    changes later: `sn`, the server's sequence number.  `cached` lets MEGA send
+    the copy it already has, as its own apps do; the changes bring it up to date.
+    """
+    raw = m._api_request({"a": "f", "c": 1, "r": 1, **({"ca": 1} if cached else {})})
+    raw.setdefault("ok", [])
+    raw.setdefault("s", [])
+    shared = {}
+    m._init_shared_keys(raw, shared)
+    files, system, me = {}, {}, ""
+    for node in raw["f"]:
+        node = m._process_file(node, shared)
+        if node["t"] == 2:
+            me = node.get("u") or ""
+        if node["t"] in (2, 3, 4):
+            system[node["h"]] = "/" if node["t"] == 2 else f"/_system_{node['t']}"
+        if node["a"]:
+            files[node["h"]] = node
+    return files, {
+        "sn": raw.get("sn") or "", "me": me, "owner": _tree_owner(m),
+        "system": json.dumps(system), "shared": json.dumps(shared),
+    }
+
+
+def _tree_changes(m, sn):
+    """([change packets], new sn) since `sn`.  Raises _TreeReload when MEGA no
+    longer has them, MegaError when the session is over."""
+    import requests, time as _time
+    url = f"{getattr(m, 'schema', 'https')}://g.api.{getattr(m, 'domain', 'mega.co.nz')}/sc"
+    packets, tries = [], 0
+    while True:
+        resp = requests.post(url, params={"sn": sn, "sid": m.sid}, timeout=60)
+        resp.raise_for_status()
+        body = resp.json()
+        if isinstance(body, list) and len(body) == 1:
+            body = body[0]
+        if isinstance(body, int):
+            if body in (-3, -4) and tries < 4:  # busy
+                tries += 1
+                _time.sleep(2 ** tries)
+                continue
+            if body in (-3, -4):
+                raise OSError(f"MEGA is busy ({body})")
+            if body == -15:
+                raise MegaError("ESID, session expired", code="session_expired")
+            raise _TreeReload(f"MEGA answered {body}")
+        packets += body.get("a") or []
+        if "w" in body or not body.get("sn") or body["sn"] == sn:
+            return packets, body.get("sn") or sn  # nothing more for now
+        sn = body["sn"]
+
+
+_SUBTREE = ("WITH RECURSIVE sub(h) AS (SELECT ? UNION "
+            "SELECT n.handle FROM nodes n JOIN sub ON n.parent = sub.h) ")
+
+
+def _tree_apply(m, conn, meta, packets):
+    """Apply MEGA change packets to the index (the caller owns the transaction).
+
+    Keeps paths and recursive folder sizes exact without touching other rows.
+    """
+    from mega.crypto import base64_url_decode, decrypt_attr
+    system = json.loads(meta["system"])
+    shared = {u: {h: tuple(k) for h, k in keys.items()}
+              for u, keys in json.loads(meta["shared"]).items()}
+    moving, changed = set(), 0
+
+    def row(h):
+        return conn.execute("SELECT * FROM nodes WHERE handle=?", (h,)).fetchone()
+
+    def totals(r):
+        return (1, r["size"] or 0) if r["type"] == 0 else (r["rcount"] or 0, r["rsize"] or 0)
+
+    def add_up(parent, count, size):
+        """Add to the totals of every folder above."""
+        for _ in range(1000):
+            r = row(parent) if parent and parent not in system else None
+            if r is None:
+                return
+            conn.execute("UPDATE nodes SET rcount=rcount+?, rsize=rsize+?, size=size+? WHERE handle=?",
+                         (count, size, size, parent))
+            parent = r["parent"]
+
+    def child_path(parent, name):
+        # An unknown parent counts as the root, like in a full read.
+        r = None if parent in system else row(parent)
+        base = system.get(parent) or (r["path"] if r else "/")
+        return base.rstrip("/") + "/" + name
+
+    def delete(h):
+        r = row(h)
+        if r is None or h in system:
+            return
+        count, size = totals(r)
+        add_up(r["parent"], -count, -size)
+        conn.execute(_SUBTREE + "DELETE FROM nodes WHERE handle IN (SELECT h FROM sub)", (h,))
+
+    def place(r, parent, name):
+        """Move and/or rename an existing node, with everything below it."""
+        h = r["handle"]
+        if parent != r["parent"]:
+            count, size = totals(r)
+            add_up(r["parent"], -count, -size)
+            conn.execute("UPDATE nodes SET parent=? WHERE handle=?", (parent, h))
+            add_up(parent, count, size)
+        path = child_path(parent, name)
+        conn.execute("UPDATE nodes SET name=?, name_lower=? WHERE handle=?", (name, name.lower(), h))
+        if path != r["path"]:
+            conn.execute(_SUBTREE + "UPDATE nodes SET path = ? || substr(path, ?) "
+                         "WHERE handle IN (SELECT h FROM sub)", (h, path, len(r["path"]) + 1))
+
+    def upsert(raw):
+        h, parent = raw["h"], raw.get("p")
+        moving.discard(h)
+        if raw.get("t") not in (0, 1):
+            return
+        above = row(parent) if parent not in system else None
+        if above is not None and above["type"] == 0:
+            delete(h)  # an old version, kept by MEGA below the new file
+            return
+        old = row(h)
+        try:
+            node = m._process_file(dict(raw), shared)
+            attrs = node["a"]
+        except (KeyError, ValueError, TypeError, IndexError):
+            attrs = None
+        name = attrs.get("n") if isinstance(attrs, dict) else None
+        if old is not None:
+            place(old, parent, name or old["name"])
+            if name:
+                conn.execute("UPDATE nodes SET node_json=? WHERE handle=?", (_node_json(node), h))
+            return
+        if not name:
+            return  # undecryptable: left out, like in a full read
+        file = raw["t"] == 0
+        conn.execute("INSERT INTO nodes VALUES (?,?,?,?,?,?,?,?,?,?)", (
+            h, parent, raw["t"], name, name.lower(), raw.get("s") if file else 0,
+            child_path(parent, name), None if file else 0, None if file else 0, _node_json(node)))
+        if file:
+            add_up(parent, 1, raw.get("s") or 0)
+
+    for p in packets:
+        kind = p.get("a")
+        if kind == "t":
+            changed += 1
+            # Folders can only be placed once the folder above them is known.
+            todo = list((p.get("t") or {}).get("f") or [])
+            while todo:
+                waiting = {n["h"] for n in todo}
+                ready = [n for n in todo if n.get("p") not in waiting] or todo
+                for n in ready:
+                    upsert(n)
+                done = {n["h"] for n in ready}
+                todo = [n for n in todo if n["h"] not in done]
+        elif kind == "d":
+            changed += 1
+            if p.get("m"):
+                moving.add(p["n"])  # half of a move: a "t" gives the new place
+            else:
+                delete(p["n"])
+        elif kind == "u":
+            r = row(p.get("n"))
+            if r is None or not p.get("at"):
+                continue
+            changed += 1
+            node = json.loads(r["node_json"] or "{}")
+            if not node.get("k"):
+                raise _TreeReload("no key for a renamed folder")
+            attrs = decrypt_attr(base64_url_decode(p["at"]), node["k"])
+            if not attrs or not attrs.get("n"):
+                raise _TreeReload("unreadable new name")
+            node["a"] = attrs
+            conn.execute("UPDATE nodes SET node_json=? WHERE handle=?", (_node_json(node), r["handle"]))
+            if attrs["n"] != r["name"]:
+                place(r, r["parent"], attrs["n"])
+        elif kind in ("s", "s2") and p.get("u") != "EXP" and p.get("o") != meta.get("me"):
+            raise _TreeReload("a folder shared by someone else changed")
+    for h in moving:
+        delete(h)  # moved out of reach
+    return changed
+
+
+def _node_json(node):
+    """What is kept of a node: everything for a file (the download needs it),
+    the key alone for a folder (to read its new name if it is renamed)."""
+    if node.get("t") == 1:
+        return json.dumps({"t": 1, "k": node["k"]}) if isinstance(node.get("k"), (tuple, list)) else None
+    return json.dumps(node)
+
+
+def _tree_sync(m, meta):
+    """Bring the index up to date with only what changed.  Raises _TreeReload."""
+    import sqlite3, time as _time
+    if not meta.get("sn"):
+        raise _TreeReload("index made by an older version")
+    packets, sn = _tree_changes(m, meta["sn"])
+    conn = _tree_conn()
+    try:
+        with conn:  # one transaction: readers see all of it or nothing
+            changed = _tree_apply(m, conn, meta, packets) if packets else 0
+            conn.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)",
+                             [("sn", sn), ("ts", str(_time.time())), ("sid", m.sid or "")])
+    except (sqlite3.Error, KeyError, ValueError, TypeError) as e:
+        raise _TreeReload(f"{type(e).__name__}: {e}")
+    finally:
+        conn.close()
+    if changed:
+        print(f"[mega-import] tree updated: {changed} change(s)", file=sys.stderr)
+
+
+def _get_tree(m):
+    """Connection to an up-to-date SQLite tree index.
+
+    The full tree is only read once: afterwards MEGA is asked, at most every
+    MEGA_TREE_SYNC seconds, for what changed.  Serialized across processes
+    (flock) so concurrent tasks don't each do it."""
     import time as _time
-    sid = getattr(m, "sid", None)
-    if _tree_fresh(sid):
+
+    def _age(meta):
+        return _time.time() - float(meta["ts"]) if meta else float("inf")
+
+    interval = _int_env("MEGA_TREE_SYNC", 300)
+    if _age(_tree_meta(m)) < interval:
         return _tree_conn()
     lock_dir = Path(_tempfile.gettempdir()) / "mega_tree_lock"
     with _publish_lock(lock_dir):
-        if _tree_fresh(sid):  # another process ingested while we waited
+        meta = _tree_meta(m)  # another process may have done it while we waited
+        if _age(meta) < interval:
             return _tree_conn()
-        print("[mega-import] fetching full MEGA tree (index miss)...", file=sys.stderr)
-        t0 = _time.time()
-        # MEGA can stay silent for minutes while it builds the list of a large
-        # account; mega.py gives up after 160 s, which made this fail for good.
-        normal_timeout = getattr(m, "timeout", None)
-        m.timeout = _int_env("MEGA_TREE_TIMEOUT", 600)
-        try:
-            files = m.get_files()
-        finally:
-            m.timeout = normal_timeout
-        print(f"[mega-import] tree fetched: {len(files)} nodes in {_time.time()-t0:.1f}s", file=sys.stderr)
-        _tree_ingest(files, sid)
+        ttl = _int_env("MEGA_TREE_TTL", 86400)
+        if meta and not meta.get("sn") and _age(meta) < ttl:
+            return _tree_conn()  # index of an older version, still recent
+        if meta:
+            try:
+                _tree_sync(m, meta)
+                return _tree_conn()
+            except _TreeReload as e:
+                print(f"[mega-import] full tree needed: {e}", file=sys.stderr)
+            except OSError as e:  # includes every requests error
+                if _age(meta) >= ttl:
+                    raise MegaError(f"Could not reach MEGA: {e}", code="network")
+                print(f"[mega-import] tree not updated, using the last one: {e}", file=sys.stderr)
+                return _tree_conn()
+        for cached in (True, False):
+            print("[mega-import] fetching full MEGA tree...", file=sys.stderr)
+            t0 = _time.time()
+            # MEGA can stay silent for minutes while it builds the list of a large
+            # account; mega.py gives up after 160 s, which made this fail for good.
+            normal_timeout = getattr(m, "timeout", None)
+            m.timeout = _int_env("MEGA_TREE_TIMEOUT", 600)
+            try:
+                files, extra = _tree_fetch(m, cached)
+            finally:
+                m.timeout = normal_timeout
+            print(f"[mega-import] tree fetched: {len(files)} nodes in {_time.time()-t0:.1f}s", file=sys.stderr)
+            _tree_ingest(files, m.sid, extra)
+            del files
+            if not extra["sn"]:
+                break
+            try:
+                _tree_sync(m, _tree_meta(m))
+                break
+            except _TreeReload as e:  # MEGA's copy was too old to be updated
+                print(f"[mega-import] cannot update that tree: {e}", file=sys.stderr)
+            except OSError as e:
+                print(f"[mega-import] tree not updated: {e}", file=sys.stderr)
+                break
     return _tree_conn()
 
 
@@ -1437,6 +1697,19 @@ class _DownloadPaused(Exception):
     """Raised to stop an in-flight download but KEEP the partial (resumable)."""
 
 
+class _QuotaReached(MegaError):
+    """MEGA's transfer limit: nothing more can be downloaded for `wait` seconds."""
+
+    def __init__(self, wait=None):
+        super().__init__("MEGA transfer limit reached", code="quota")
+        try:
+            wait = int(float(wait))
+        except (TypeError, ValueError):
+            wait = 0
+        # MEGA does not always say how long: then try again every half hour.
+        self.wait = min(max(wait + 5, 30), 7 * 86400) if wait > 0 else 1800
+
+
 class _DownloadCancelled(Exception):
     """Raised to stop an in-flight download and DISCARD the partial."""
 
@@ -1495,7 +1768,14 @@ def _resumable_download(m, handle, node, out_dir, fname, expected_size, stop_che
         except OSError:
             offset = 0
 
-    fd = m._api_request({"a": "g", "g": 1, "n": handle})  # fresh URL each attempt
+    try:
+        fd = m._api_request({"a": "g", "g": 1, "n": handle})  # fresh URL each attempt
+    except Exception as e:
+        if getattr(e, "code", None) == -17:
+            raise _QuotaReached()
+        raise
+    if fd.get("e") == -17:
+        raise _QuotaReached(fd.get("tl"))
     if "g" not in fd:
         raise MegaError("File not accessible anymore", code="gone")
     url = fd["g"]
@@ -1510,6 +1790,8 @@ def _resumable_download(m, handle, node, out_dir, fname, expected_size, stop_che
     _to = (_int_env("MEGA_CONNECT_TIMEOUT", 15), _int_env("MEGA_READ_TIMEOUT", 60))
     headers = {"Range": f"bytes={offset}-"} if offset > 0 else {}
     resp = _rq.get(url, headers=headers, stream=True, timeout=_to)
+    if resp.status_code == 509:
+        raise _QuotaReached(resp.headers.get("X-MEGA-Time-Left"))
     if offset > 0 and resp.status_code != 206:
         print(f"[mega-import] resume not honored (HTTP {resp.status_code}); restarting {fname}", file=sys.stderr)
         offset = 0
@@ -1610,7 +1892,7 @@ def _download_one(m, file_nid, file_node, dest_path, fname, target_file, expecte
             if warning:
                 result["warning"] = warning
             return result
-        except (_DownloadPaused, _DownloadCancelled):
+        except (_DownloadPaused, _DownloadCancelled, _QuotaReached):
             raise  # not a failure — let the worker record paused/cancelled
         except ValueError as e:
             last_err = f"ValueError: {str(e)[:400]}"
@@ -1884,6 +2166,44 @@ def _ensure_worker(server_connection):
         return pid
 
 
+def _free_bytes(path):
+    """Free space where `path` is, or will be, created.  None if unknown."""
+    import shutil
+    path = Path(path)
+    for p in (path, *path.parents):
+        if p.exists():
+            try:
+                return shutil.disk_usage(p).free
+            except OSError:
+                return None
+    return None
+
+
+def _space_short(path, need, where="on the server"):
+    """Message when `need` more bytes don't fit at `path`, else None."""
+    keep = _int_env("MEGA_MIN_FREE_BYTES", 1 << 30)
+    free = _free_bytes(path)
+    if free is None or need + keep <= free:
+        return None
+    gb = lambda n: f"{n / (1 << 30):.1f} GB"
+    return (f"Not enough space {where}: {gb(need)} needed, {gb(free)} free "
+            f"({gb(keep)} is always kept free)")
+
+
+def _transfer_left(m):
+    """Bytes left in the account's MEGA transfer allowance.  None when unknown:
+    free accounts have a limit per IP address that MEGA does not announce."""
+    try:
+        m.timeout = 20  # only a hint in the preview: not worth a long wait
+        r = m._api_request({"a": "uq", "xfer": 1, "v": 1})
+        top = r.get("mxfer")
+        used = [r.get(k) or 0 for k in ("caxfer", "csxfer", "tuo", "tua")]
+        return max(0, int(top - sum(used))) if top else None
+    except Exception as e:
+        print(f"[mega-import] transfer allowance unknown: {e}", file=sys.stderr)
+        return None
+
+
 def action_enqueue(args):
     """Expand the requested paths to individual files and append them to the
     background queue, then ensure the detached worker is running.  Returns
@@ -1964,6 +2284,19 @@ def action_enqueue(args):
             it["fname"] = _unique_filename(
                 it["dest_filename"] or it["path"].rsplit("/", 1)[-1],
                 it["handle"], it["size"], Path(it["dest"]), claims.setdefault(it["dest"], {}))
+        # Refuse now rather than fill the disk hours later.  Files already there
+        # cost nothing; those still waiting in the queue do.
+        need = 0
+        for it in new_items + [i for i in q["items"] if i.get("dest_root") == dest_abs
+                               and i.get("status") in ("pending", "downloading", "paused")]:
+            try:
+                there = os.path.getsize(os.path.join(it["dest"], it["fname"])) == it["size"]
+            except OSError:
+                there = False
+            need += 0 if there else (it.get("size") or 0)
+        short = _space_short(dest_abs, need) if need else None
+        if short:
+            raise MegaError(f"{short}. Nothing was queued: select less, or free some space.", code="no_space")
         nxt = int(q.get("next_id") or 0)
         stamp = int(_now())
         for it in new_items:
@@ -2034,6 +2367,8 @@ def action_queue_status(_args):
         "items": items,
         "counts": counts,
         "worker_alive": worker_alive,
+        # Set while the worker waits for the end of MEGA's transfer limit.
+        "quota_until": q.get("quota_until") if (q.get("quota_until") or 0) > _now() else None,
         "updated_at": q.get("updated_at", 0),
     }
 
@@ -2085,11 +2420,18 @@ def action_queue_control(args):
     - pause:  stop downloading but KEEP the partial → resumes later from it.
     - resume: re-queue a paused/errored/cancelled item (downloads from its partial).
     - cancel: stop and DISCARD the partial.
+    - retry_quota (no id): don't wait for the end of MEGA's transfer limit.
     A file mid-download is signalled via a `control` flag the worker polls; a
     pending/paused one is updated directly.
     """
     item_id = args.get("id")
     op = (args.get("op") or "").lower()
+    if op == "retry_quota":
+        with _publish_lock(_queue_lock_dir()):
+            q = _load_queue()
+            if q.pop("quota_until", None):
+                _save_queue(q)
+        return {"ok": True, "op": op}
     if not item_id or op not in ("pause", "resume", "cancel"):
         raise MegaError("queue_control needs id + op in pause|resume|cancel", code="bad_args")
     with _publish_lock(_queue_lock_dir()):
@@ -2132,6 +2474,25 @@ def action_queue_control(args):
     return {"ok": True, "op": op, "id": item_id}
 
 
+def _wait_for_quota():
+    """Sleep until MEGA's transfer limit is over.  Returns early when nothing is
+    left to download or when the user asks to try now (quota_until removed)."""
+    import time as _time
+    while True:
+        q = _load_queue()
+        until = q.get("quota_until")
+        if not until:
+            return
+        if _now() >= until or not any(it.get("status") == "pending" for it in q["items"]):
+            with _publish_lock(_queue_lock_dir()):
+                q = _load_queue()
+                if q.get("quota_until") == until:
+                    q.pop("quota_until")
+                    _save_queue(q)
+            return
+        _time.sleep(min(5, max(0.05, until - _now())))
+
+
 def _worker_download(m, conn, item, stop_check=None):
     """Download one queued file (path → node → _download_one)."""
     dest_path = Path(item["dest"]).expanduser().resolve()
@@ -2161,6 +2522,16 @@ def _worker_download(m, conn, item, stop_check=None):
     # "fname" is reserved at enqueue; older queue entries don't have it.
     fname = item.get("fname") or _slugify_filename(item.get("dest_filename") or raw)
     target = dest_path / fname
+    size = row["size"] or 0
+    try:
+        there = target.stat().st_size == size
+    except OSError:
+        there = False
+    if not there:
+        short = _space_short(dest_path, size) or _space_short(
+            staging_dir or _partials_dir(), size, "in the server's temporary folder")
+        if short:
+            return {"status": "error", "error": short}
     if staging_dir is not None:
         _await_staging_capacity(staging_dir)
     return _download_one(m, row["handle"], file_node, dest_path, fname, target,
@@ -2279,6 +2650,7 @@ def _worker_loop(server_connection):
     dests, add_dests = set(), set()
     try:
         while True:
+            _wait_for_quota()
             with _publish_lock(_queue_lock_dir()):
                 q = _load_queue()
                 item = next((it for it in q["items"] if it["status"] == "pending"), None)
@@ -2310,11 +2682,15 @@ def _worker_loop(server_connection):
             # Per-file cooperative stop: the worker polls the item's control flag
             # between download chunks (set by action_queue_control).
             res = None
-            stop_kind = None
+            stop_kind = quota_until = None
             try:
                 res = _worker_download(m, conn, item, stop_check=lambda: _item_control(item["id"]))
             except _DownloadPaused:
                 stop_kind = "paused"
+            except _QuotaReached as e:
+                stop_kind = "pending"  # its partial is kept
+                quota_until = _now() + e.wait
+                print(f"[mega-import] MEGA transfer limit reached, next try in {e.wait}s", file=sys.stderr)
             except _DownloadCancelled:
                 stop_kind = "cancelled"
                 _delete_partial(item.get("handle"))
@@ -2327,8 +2703,13 @@ def _worker_loop(server_connection):
                     add_dests.add(item.get("dest_root") or item["dest"])
             with _publish_lock(_queue_lock_dir()):
                 q = _load_queue()
+                if quota_until:
+                    q["quota_until"] = quota_until
                 for it in q["items"]:
                     if it.get("id") == item["id"]:
+                        if stop_kind == "pending":
+                            it["status"] = stop_kind  # a pause/cancel sent meanwhile stays set
+                            continue
                         it.pop("control", None)
                         if stop_kind:
                             it["status"] = stop_kind   # paused (keep partial) / cancelled
@@ -2452,6 +2833,7 @@ def action_preview(args):
                 out_files.append({"path": fp, "size": sz, "ext": ext})
     finally:
         conn.close()
+    dest = Path(args.get("dest") or DEFAULT_DEST).expanduser().resolve()
 
     by_ext = {}
     for f in out_files:
@@ -2464,6 +2846,9 @@ def action_preview(args):
         "total_size": sum(f["size"] for f in out_files),
         "by_ext": by_ext,
         "files": out_files,
+        "free": _free_bytes(dest),
+        "keep_free": _int_env("MEGA_MIN_FREE_BYTES", 1 << 30),
+        "transfer_left": _transfer_left(m),
     }
 
 

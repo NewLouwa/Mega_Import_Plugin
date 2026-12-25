@@ -430,7 +430,7 @@
     _timeoutMs(action, sizeBytes) {
       if (action === "login") return 10 * 60 * 1000;  // 10 min
       // list/find/preview trigger a one-time full-tree fetch + SQLite ingest on
-      // the first call after login (or after the 24h index TTL). On a large
+      // the first call after login (or when MEGA cannot list the changes). On a large
       // account that fetch alone measured 3-5 min, so allow 15 min — otherwise
       // the UI times out while the backend is still (correctly) ingesting.
       // Every subsequent navigation is an indexed query (~ms).
@@ -569,10 +569,10 @@
       return this._session;
     },
 
-    async previewExpansion(paths) {
+    async previewExpansion(paths, dest) {
       // Server-side recursive expansion. Returns:
       //   { total_files, total_size, by_ext: {ext:{count,bytes}}, files:[{path,size,ext}] }
-      return this._runTask("preview", { paths });
+      return this._runTask("preview", dest ? { paths, dest } : { paths });
     },
 
     async tempProgress() {
@@ -821,6 +821,7 @@
             inFlight: downloading ? 1 : 0,
             current: downloading ? downloading.path : null,
             items: mine,            // per-file rows (id/status/handle/size) for the UI
+            quotaUntil: st.quota_until,
             lastResult: null,
           });
 
@@ -1287,7 +1288,9 @@
   <section class="mega-help-section">
     <h5>Troubleshooting</h5>
     <dl class="mega-help-dl">
-      <dt>The first folder takes minutes</dt><dd>After a login, the plugin reads the whole file list of the account once. Folders then open instantly for 24 hours.</dd>
+      <dt>The first folder takes minutes</dt><dd>The plugin reads the whole file list of the account once. After that it only asks MEGA for what changed, so new files show up within 5 minutes.</dd>
+      <dt>"MEGA's transfer limit is reached"</dt><dd>MEGA limits how much you can download. The import waits on the server and resumes by itself, without losing what was downloaded.</dd>
+      <dt>"Not enough space"</dt><dd>The import would not fit on the server's disk, so nothing was started. 1 GB is always kept free.</dd>
       <dt>A download looks stuck</dt><dd>A stalled connection times out and retries automatically, resuming from its partial. If a file stays wedged, use its <strong>&#10005;</strong> to cancel and <strong>&#9654;</strong> to retry.</dd>
       <dt>Imports don't appear in the library</dt><dd>Make sure the destination is a Stash library path (enable "Auto-add to library") and that the post-import scan ran.</dd>
       <dt>Progress panel empty after reopening</dt><dd>It re-attaches on load; if the tab was closed mid-import, give it a moment to pull the queue status.</dd>
@@ -1486,6 +1489,7 @@
         try {
           const st = await MegaApiClient.queueStatus();
           if (stop) return;
+          setQuotaUntil(st.quota_until || null);
           const byId = {};
           (st.items || []).forEach(it => { byId[it.id] = it; });
           setProgressRows(prev => prev.map(r => {
@@ -1523,6 +1527,8 @@
       try { await MegaApiClient.queueControl(row.id, op); }
       catch (e) { console.error("[mega-import] queueControl failed", e); }
     }, []);
+    // Epoch seconds while the server waits for the end of MEGA's transfer limit.
+    const [quotaUntil, setQuotaUntil] = React.useState(null);
     // Pre-import preview modal state.
     // null = no modal; otherwise { loading, manifest, excluded: Set<path>, excludeExts: Set<ext> }
     const [previewState, setPreviewState] = React.useState(null);
@@ -1763,6 +1769,7 @@
           (settings.dest || "").trim() || null,
           (p) => {
             setProgress(p);
+            setQuotaUntil((p && p.quotaUntil) || null);
             if (!p || !p.items) return;
             setProgressRows(prev => {
               const prevById = {};
@@ -1892,7 +1899,7 @@
         },
       });
       try {
-        const manifest = await MegaApiClient.previewExpansion(selectedItems);
+        const manifest = await MegaApiClient.previewExpansion(selectedItems, (settings.dest || "").trim());
         setPreviewState(prev => prev && ({ ...prev, loading: false, manifest }));
       } catch (e) {
         toast.error(`Preview failed: ${e.message || e}`);
@@ -2157,6 +2164,17 @@
             className: "mega-progress-bar-inner",
             style: { width: ((progress.completed / Math.max(progress.total, 1)) * 100) + "%" },
           })
+        ),
+        quotaUntil && React.createElement(
+          Alert, { variant: "warning", className: "mt-2 mb-2 d-flex justify-content-between align-items-center" },
+          `MEGA's transfer limit is reached. The import resumes by itself around ${new Date(quotaUntil * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })}. You can close this page.`,
+          React.createElement(Button, {
+            variant: "outline-secondary", size: "sm", className: "ml-3",
+            onClick: () => {
+              setQuotaUntil(null);
+              MegaApiClient.queueControl(null, "retry_quota").catch(e => toast.error(`${e.message || e}`));
+            },
+          }, "Try now")
         ),
         // Per-file rows. Active downloads float to the top so they're always visible.
         progressRows.length > 0 && React.createElement(
@@ -2581,7 +2599,7 @@
             React.createElement(Icon, { icon: faSpinner, spin: true }),
             " Loading…",
             React.createElement("div", { className: "small text-muted mt-2" },
-              "After a login, the plugin reads the whole file list of the account once. This can take a few minutes on a large account.")
+              "The first time, the plugin reads the whole file list of the account. This can take a few minutes on a large account.")
           ),
           // Grid container — tiles flow N per row, wrapping naturally.
           React.createElement(
@@ -2761,6 +2779,12 @@
                     .filter(f => !excludeExts.has(f.ext));
                   const remainingBytes = remainingFiles.reduce((a, f) => a + (f.size || 0), 0);
                   const alreadyImported = remainingFiles.filter(f => importedSet.has(f.path)).length;
+                  const toDownload = remainingFiles
+                    .filter(f => !(settings.skipAlreadyImported && importedSet.has(f.path)))
+                    .reduce((a, f) => a + (f.size || 0), 0);
+                  const known = (n) => typeof n === "number";
+                  const tooBig = known(m.free) && toDownload + (m.keep_free || 0) > m.free;
+                  const overQuota = known(m.transfer_left) && toDownload > m.transfer_left;
                   return React.createElement(
                     React.Fragment,
                     null,
@@ -2774,6 +2798,15 @@
                       settings.skipAlreadyImported && alreadyImported > 0 && React.createElement(
                         "div", { className: "small text-warning mt-1" },
                         `${alreadyImported} of those will be skipped — already imported (toggle off in Settings to re-download).`
+                      ),
+                      known(m.free) && React.createElement(
+                        "div", { className: "small mt-1 " + (tooBig ? "text-danger" : "text-muted") },
+                        `To download: ${humanSize(toDownload) || "0 B"}. Free on the server: ${humanSize(m.free) || "0 B"}.`,
+                        tooBig && ` That does not fit (${humanSize(m.keep_free)} is always kept free): exclude some files or free some space.`
+                      ),
+                      overQuota && React.createElement(
+                        "div", { className: "small text-warning mt-1" },
+                        `Your MEGA transfer allowance has ${humanSize(m.transfer_left) || "0 B"} left. The import will pause there and resume by itself.`
                       )
                     ),
 

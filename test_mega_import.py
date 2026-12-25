@@ -348,6 +348,10 @@ class ActionFindTests(unittest.TestCase):
         fd, self._dbpath = tempfile.mkstemp(suffix=".sqlite")
         os.close(fd); os.unlink(self._dbpath)  # _get_tree ingests on first use
         os.environ["MEGA_TREE_DB"] = self._dbpath
+        import mega_import
+        p = patch.object(mega_import, "_tree_fetch", lambda m, cached: (m.get_files(), {"sn": ""}))
+        p.start()
+        self.addCleanup(p.stop)
 
     def tearDown(self):
         import os
@@ -722,12 +726,13 @@ class TreeIndexTests(unittest.TestCase):
         seen = []
         m = MagicMock(sid="other-sid", timeout=160)
         m.get_files.side_effect = lambda: seen.append(m.timeout) or _fake_files()
-        self.mod._get_tree(m).close()
+        with patch.object(self.mod, "_tree_fetch", lambda m, cached: (m.get_files(), {"sn": ""})):
+            self.mod._get_tree(m).close()
         self.assertEqual((seen, m.timeout), ([600], 160))
 
     def test_fresh_after_ingest(self):
-        self.assertTrue(self.mod._tree_fresh("sid1"))
-        self.assertFalse(self.mod._tree_fresh("other-sid"))
+        self.assertTrue(self.mod._tree_meta(MagicMock(sid="sid1")))
+        self.assertFalse(self.mod._tree_meta(MagicMock(sid="other-sid")))
 
     def test_resolve_root_and_path(self):
         h, p = self.mod._db_resolve(self.conn, "/")
@@ -755,6 +760,164 @@ class TreeIndexTests(unittest.TestCase):
         rows = self.mod._db_collect_files(self.conn, fold)
         self.assertEqual([r["path"] for r in rows], ["/Movies/video.mp4"])
         self.assertEqual(rows[0]["size"], 1048576)
+
+
+try:
+    from mega import crypto as _mc
+except ImportError:
+    _mc = None
+
+
+class FakeAccount:
+    """A MEGA account with real node encryption: answers a full read and lists
+    the changes made since then, like the server."""
+
+    def __init__(self):
+        self.key = (11, 22, 33, 44)
+        self.nodes, self.log, self.count = {}, [], 0
+        for h, t in (("ROOT", 2), ("INBOX", 3), ("TRASH", 4)):
+            self.nodes[h] = {"h": h, "t": t, "p": "", "a": "", "k": "", "u": "me"}
+        self.keys = {}
+
+    def _attr(self, name, k):
+        return _mc.base64_url_encode(_mc.encrypt_attr({"n": name}, k))
+
+    def add(self, parent, name, size=None):
+        self.count += 1
+        h = f"H{self.count}"
+        key = tuple(self.count * 1000 + i for i in range(4 if size is None else 8))
+        k = key if size is None else tuple(key[i] ^ key[i + 4] for i in range(4))
+        self.keys[h] = k
+        self.nodes[h] = {"h": h, "t": 1 if size is None else 0, "p": parent, "u": "me",
+                         "a": self._attr(name, k), "s": size or 0,
+                         "k": "me:" + _mc.a32_to_base64(_mc.encrypt_key(key, self.key))}
+        self.log.append({"a": "t", "t": {"f": [dict(self.nodes[h])]}})
+        return h
+
+    def below(self, h):
+        out = [h]
+        for x in out:
+            out += [n["h"] for n in self.nodes.values() if n["p"] == x]
+        return out
+
+    def rename(self, h, name):
+        self.nodes[h]["a"] = self._attr(name, self.keys[h])
+        self.log.append({"a": "u", "n": h, "u": "me", "at": self.nodes[h]["a"], "ts": 1})
+
+    def move(self, h, parent, whole=False):
+        self.nodes[h]["p"] = parent
+        sent = [dict(self.nodes[x]) for x in (self.below(h) if whole else [h])]
+        self.log += [{"a": "d", "n": h, "m": 1}, {"a": "t", "t": {"f": sent}}]
+
+    def delete(self, h):
+        for x in self.below(h):
+            del self.nodes[x]
+        self.log.append({"a": "d", "n": h})
+
+    def client(self):
+        from mega import Mega
+        m = Mega()
+        m.sid, m.master_key = "sid", self.key
+        self.full_reads = getattr(self, "full_reads", 0)
+
+        def api(req):
+            assert req["a"] == "f"
+            self.full_reads += 1
+            return {"f": [dict(n) for n in self.nodes.values()], "sn": str(len(self.log))}
+        m._api_request = api
+        return m
+
+    def post(self, url, params=None, **_):
+        """The /sc endpoint, three changes at a time."""
+        start = int(params["sn"])
+        some = self.log[start:start + 3]
+        body = {"a": some, "sn": str(start + len(some))} if some else {"w": "https://wait", "sn": params["sn"]}
+        return MagicMock(json=lambda: json.loads(json.dumps(body)))
+
+
+@unittest.skipUnless(_mc, "needs mega.py")
+class TreeChangesTests(unittest.TestCase):
+    def setUp(self):
+        import mega_import
+        self.mi, self.acc = mega_import, FakeAccount()
+        self.dir = tempfile.mkdtemp()
+        env = {"MEGA_TREE_DB": self.dir + "/tree.sqlite", "MEGA_TREE_SYNC": "-1"}
+        for p in (patch.dict("os.environ", env), patch("requests.post", self.acc.post),
+                  patch.object(mega_import, "_int_env", lambda k, d: -1 if k == "MEGA_TREE_SYNC" else d)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.m = self.acc.client()
+
+    def _dump(self):
+        conn = self.mi._get_tree(self.m)
+        rows = {}
+        for r in conn.execute("SELECT * FROM nodes"):
+            r = dict(r)
+            r["node_json"] = {k: v for k, v in json.loads(r["node_json"] or "{}").items()
+                              if k in ("k", "iv", "meta_mac", "a", "h", "s")}
+            rows[r["handle"]] = r
+        conn.close()
+        return rows
+
+    def _check(self):
+        """The updated index must equal one built from a full read."""
+        before = self.acc.full_reads
+        got = self._dump()
+        self.assertEqual(self.acc.full_reads, before, "a full read was needed")
+        files, extra = self.mi._tree_fetch(self.m, False)
+        self.mi._tree_ingest(files, "sid", extra)
+        self.assertEqual(got, self._dump())
+
+    def test_random_changes_match_a_full_read(self):
+        import random
+        for seed in range(12):
+            rnd, acc = random.Random(seed), self.acc
+            self._dump()
+            for _ in range(6):
+                for _ in range(rnd.randint(1, 9)):
+                    own = [n for n in acc.nodes.values() if n["t"] in (0, 1)]
+                    folders = ["ROOT", "TRASH"] + [n["h"] for n in own if n["t"] == 1]
+                    op = rnd.choice("aaaafffrrmmmd") if own else "f"
+                    name = rnd.choice(["x", "\u00e9t\u00e9", "\U0001f51e a", "100%_", "b.jpg"]) + str(rnd.randint(1, 3))
+                    if op in "af":
+                        acc.add(rnd.choice(folders), name, rnd.randint(1, 999) if op == "a" else None)
+                        continue
+                    h = rnd.choice(own)["h"]
+                    if op == "r":
+                        acc.rename(h, name)
+                    elif op == "d":
+                        acc.delete(h)
+                    else:
+                        inside = set(acc.below(h))
+                        acc.move(h, rnd.choice([f for f in folders if f not in inside]), rnd.random() < .5)
+                self._check()
+
+    def test_new_login_keeps_the_index(self):
+        self.acc.add("ROOT", "a.jpg", 5)
+        self._dump()
+        self.m.sid = "another session"
+        self.assertEqual(len(self._dump()), 2)
+        self.assertEqual(self.acc.full_reads, 1)
+        self.m.master_key = (1, 2, 3, 4)  # another account
+        self.assertFalse(self.mi._tree_meta(self.m))
+
+    def test_too_old_reads_everything_again(self):
+        self._dump()
+        self.acc.add("ROOT", "a.jpg", 5)
+        too_old = [MagicMock(json=lambda: -6)]
+        with patch("requests.post", lambda *a, **k: too_old.pop() if too_old else self.acc.post(*a, **k)):
+            self.assertEqual(len(self._dump()), 2)
+        self.assertEqual(self.acc.full_reads, 2)
+
+    def test_offline_keeps_the_last_index_and_expired_session_says_so(self):
+        self.acc.add("ROOT", "a.jpg", 5)
+        self._dump()
+        with patch("requests.post", side_effect=ConnectionError("down")):
+            self.assertEqual(len(self._dump()), 2)
+        with patch("requests.post", return_value=MagicMock(json=lambda: -15)):
+            with self.assertRaises(self.mi.MegaError) as cm:
+                self._dump()
+        self.assertEqual("session_expired", cm.exception.code)
 
 
 class TestQueueStateMachine(unittest.TestCase):
@@ -893,6 +1056,73 @@ class TestQueueStateMachine(unittest.TestCase):
         # Importing them again reuses the same names, so nothing is refetched.
         for it in self._enqueue(files).values():
             self.assertIn(it["fname"], ("01.jpg", "01_h2.jpg"))
+
+    # --- disk space ---------------------------------------------------------
+    def test_import_that_does_not_fit_is_refused(self):
+        self._write([])
+        files = {"/a/1.jpg": ("h1", 3 << 30), "/a/2.jpg": ("h2", 3 << 30)}
+        with patch.object(self.mi, "_free_bytes", return_value=6 << 30):
+            with self.assertRaises(self.mi.MegaError) as cm:
+                self._enqueue(files)
+        self.assertEqual(("no_space", []), (cm.exception.code, self._read()["items"]))
+        with patch.object(self.mi, "_free_bytes", return_value=7 << 30):
+            self.assertEqual(len(self._enqueue(files)), 2)
+            # What is already waiting counts too.
+            with self.assertRaises(self.mi.MegaError):
+                self._enqueue({"/b/3.jpg": ("h3", 1 << 30)})
+
+    # --- recovery of files overwritten before 1.6.2 -------------------------
+    def test_recovery_only_takes_lost_files_under_new_names(self):
+        sys.path.insert(0, str(Path(__file__).parent / "tools"))
+        self.addCleanup(sys.path.pop, 0)
+        import recover_overwritten as rec
+        print_ = {"h1": "A" * 21 + "x", "h2": "B" * 27, "h3": "B" * 21 + "zz", "h5": "C" * 27, "h6": "D" * 27}
+        old = [{"handle": h, "saved_as": n, "size": s, "finished_at": t, "status": st, "dest": self.tmpdir}
+               for h, n, s, t, st in (("h1", "01.jpg", 5, 1, "ok"), ("h3", "01.JPG", 6, 2, "ok"),
+                                      ("h2", "01.jpg", 6, 3, "ok"), ("h5", "b.jpg", 1, 1, "ok"),
+                                      ("h6", "gone.jpg", 1, 1, "ok"), ("h2", "gone.jpg", 6, 2, "ok"),
+                                      ("h9", "b.jpg", 1, 9, "error"))]
+        tree = {"root": {"h": "root", "t": 2, "a": {"n": ""}}}
+        for h, size in (("h1", 5), ("h2", 6), ("h3", 6), ("h5", 1)):
+            tree[h] = {"h": h, "t": 0, "p": "root", "s": size, "a": {"n": "x.jpg", "c": print_[h]}}
+        with patch.dict("os.environ", {"MEGA_TREE_DB": self.tmpdir + "/t.sqlite"}):
+            self.mi._tree_ingest(tree, "sid")
+            conn = self.mi._tree_conn()
+            self.addCleanup(conn.close)
+            todo, skipped = rec.plan(old, conn)
+            self.assertEqual([(i["handle"], i["fname"]) for i in todo], [("h1", "01_h1.jpg")])
+            self.assertEqual(skipped, {"same content as the file that was kept": 1, "no longer on MEGA": 1})
+            self._write([])
+            self.assertEqual((rec.queue(todo), rec.queue(todo)), (1, 0))
+            (Path(self.tmpdir) / "01_h1.jpg").write_bytes(b"other")
+            self.assertEqual(rec.plan(old, conn)[0], [])
+
+    # --- MEGA's transfer limit ----------------------------------------------
+    def test_transfer_limit_waits_then_resumes(self):
+        seen = []
+
+        def download(m, conn, item, stop_check=None):
+            seen.append(self.mi.action_queue_status({})["quota_until"])
+            if len(seen) == 1:
+                e = self.mi._QuotaReached(60)
+                e.wait = 0.3
+                raise e
+            return {"status": "ok", "saved_as": "x"}
+        self._write([{"id": str(i), "status": "pending", "dest": "/d", "handle": "h"} for i in range(2)])
+        with patch.object(self.mi, "_get_mega"), patch.object(self.mi, "_get_tree"), \
+             patch.object(self.mi, "_ensure_worker"), patch.object(self.mi, "_worker_download", download):
+            self.mi._worker_loop(None)
+        q = self._read()
+        self.assertEqual([i["status"] for i in q["items"]], ["ok", "ok"])
+        self.assertEqual((len(seen), "quota_until" in q), (3, False))
+
+    def test_transfer_limit_try_now(self):
+        self._write([{"id": "1", "status": "pending"}])
+        q = self._read(); q["quota_until"] = self.mi._now() + 999
+        self.mi._save_queue(q)
+        self.assertTrue(self.mi.action_queue_control({"op": "retry_quota"})["ok"])
+        self.mi._wait_for_quota()  # returns at once
+        self.assertEqual([self.mi._QuotaReached(w).wait for w in ("100", None, "x")], [105, 1800, 1800])
 
     # --- imported MEGA folders are recreated under the destination ----------
     def _places(self, files, **args):

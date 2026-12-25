@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.8.0 — 2026-12-25
+
+### Added
+- **No more full reload every day.** The account's file list is read in full once, then the plugin only asks MEGA for what changed, at most every 5 minutes. A new login to the same account keeps the list. If MEGA cannot say what changed, the list is read in full again.
+- **Free space check.** The import preview shows what will be downloaded and what is free. An import that does not fit is refused before it starts, and 1 GB is always kept free.
+- **MEGA's transfer limit is handled.** The import waits on the server and resumes by itself, keeping what was downloaded, instead of failing file after file. "Try now" skips the wait.
+- `tools/recover_overwritten.py`: downloads again the files that versions before 1.6.2 overwrote, from the queue file of that import.
+
 ## v1.7.0 — 2026-12-25
 
 ### Added
