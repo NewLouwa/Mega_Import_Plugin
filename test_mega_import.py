@@ -560,6 +560,14 @@ class MainDispatchTests(unittest.TestCase):
         self.assertIsNone(out["error"])
         self.assertIsNotNone(out["output"])
 
+    def test_expired_session_gives_a_clear_message(self):
+        import mega_import
+        esid = Exception("ESID, Invalid or expired user session, please relogin")
+        with patch.dict(mega_import.ACTIONS, {"list": MagicMock(side_effect=esid)}):
+            out = _run_main({"action": "list", "path": "/"})
+        self.assertIn("session expired", out["error"])
+        self.assertNotIn("unhandled", out["error"])
+
     def test_output_null_on_error(self):
         out = _run_main({"action": "login"})   # missing email+password
         self.assertIsNone(out["output"])

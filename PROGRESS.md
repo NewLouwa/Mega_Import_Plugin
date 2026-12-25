@@ -10,6 +10,7 @@
 - **A paused file keeps its partial past one hour.** Orphan cleanup deleted it, so resuming restarted from zero.
 - **The queue no longer hangs on a dead worker** whose PID is a zombie or was reused after a container restart (Linux).
 - **"Rename from folder" works for more than one file.** The names were dropped for multi-file imports.
+- **An expired MEGA session says so** and asks to log in again, instead of showing `unhandled error: ESID, ...`.
 - **The background worker respects the "auto-add to library" setting** and scans only the destination, not the whole library.
 
 ### Security

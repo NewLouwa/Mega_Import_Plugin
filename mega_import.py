@@ -388,6 +388,14 @@ class MegaError(Exception):
         self.code = code
 
 
+def _error_text(e):
+    """User-facing text for an exception raised by a MEGA call."""
+    text = str(e)
+    if "ESID" in text:  # mega.py: "ESID, Invalid or expired user session, ..."
+        return "MEGA session expired. Click Disconnect, then log in again."
+    return text
+
+
 # ---------------------------------------------------------------------------
 # Session management — persist SID + master-key across subprocess calls.
 # ---------------------------------------------------------------------------
@@ -845,8 +853,8 @@ def action_whoami(_args):
         m = _make_mega(sid, master_key)
         user = m.get_user()
         return {"email": (user or {}).get("email")}
-    except Exception:
-        return {"email": None}
+    except Exception as e:
+        return {"email": None, "error": _error_text(e)}
 
 
 def action_login(args):
@@ -2130,7 +2138,7 @@ def _worker_loop(server_connection):
             for it in q["items"]:
                 if it["status"] in ("pending", "downloading"):
                     it["status"] = "error"
-                    it["error"] = f"worker: {e}"
+                    it["error"] = f"worker: {_error_text(e)}"
             _save_queue(q)
         return
 
@@ -2406,7 +2414,8 @@ def main():
     except MegaError as e:
         _write(None, str(e))
     except Exception as e:
-        _write(None, f"unhandled error: {e}")
+        text = _error_text(e)
+        _write(None, text if text != str(e) else f"unhandled error: {e}")
 
 
 if __name__ == "__main__":
