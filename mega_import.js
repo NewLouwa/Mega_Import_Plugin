@@ -530,7 +530,6 @@
     async login(email, password) {
       console.log("[mega-import] login: calling backend...");
       const result = await this._runTask("login", { email, password });
-      console.log("[mega-import] login: backend responded", result);
       if (!result || !result.email) {
         throw new Error("Backend returned no email — login may have failed silently");
       }
@@ -542,7 +541,6 @@
     async loginWithToken(sessionToken) {
       console.log("[mega-import] loginWithToken: calling backend...");
       const result = await this._runTask("login", { session_token: sessionToken });
-      console.log("[mega-import] loginWithToken: backend responded", result);
       if (!result || !result.email) {
         throw new Error("Backend returned no email — token may be invalid or expired");
       }
@@ -974,6 +972,9 @@
     return React.createElement(Button, {
       className: "nav-utility minimal",
       title: session ? "MEGA Browser" : "MEGA Import — Log in",
+      // Fixed name: Stash Custom Links identifies a shortcut by its label, so a
+      // label that changes at login would lose its category and pin.
+      "aria-label": "MEGA Import",
       onClick,
       dangerouslySetInnerHTML: { __html: megaLogoSVG },
     });
@@ -1050,7 +1051,7 @@
     if (savedToken) {
       return React.createElement(
         Modal,
-        { show, onHide: handleClose, size: "md" },
+        { show, className: "mega-modal", onHide: handleClose, size: "md" },
         React.createElement(Modal.Header, { closeButton: true },
           React.createElement("div", { className: "modal-title-with-logo" },
             React.createElement("span", { dangerouslySetInnerHTML: { __html: megaLogoSVGLarge }, className: "mega-logo-header" }),
@@ -1082,7 +1083,7 @@
 
     return React.createElement(
       Modal,
-      { show, onHide: handleClose, size: "md" },
+      { show, className: "mega-modal", onHide: handleClose, size: "md" },
       React.createElement(
         Modal.Header,
         { closeButton: !isLoading },
@@ -2699,7 +2700,7 @@
         // ===== Preview / confirm modal for folder imports =====
         previewState && React.createElement(
           Modal,
-          { show: true, onHide: () => setPreviewState(null), size: "lg" },
+          { show: true, className: "mega-modal", onHide: () => setPreviewState(null), size: "lg" },
           React.createElement(
             Modal.Header,
             { closeButton: true },

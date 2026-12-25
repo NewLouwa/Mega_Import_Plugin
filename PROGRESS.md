@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.6.3 — 2026-12-25
+
+### Added
+- **Stash Ember colours.** With the Ember theme active, the MEGA page and its dialogs use its orange and black. Without it they stay MEGA red.
+
+### Fixed
+- **One stable "MEGA Import" shortcut in Stash Custom Links.** The button changed name at login, so its category and pin were lost.
+- **The plugin no longer restyles the rest of Stash.** Its CSS turned every primary button and progress bar of Stash red and changed the spacing of every form and dialog.
+- File rows in the import preview are aligned in columns again.
+- The session token was still printed to the console in two places at login.
+
 ## v1.6.2 — 2026-12-25
 
 ### Fixed
