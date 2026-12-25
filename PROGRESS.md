@@ -1,5 +1,102 @@
 # Changelog
 
+## v1.10.0 — 2026-12-26
+
+### Added
+- **Pictures and videos in their own folders.** Settings → "Sort those folders into pic and video" saves an imported MEGA folder to `Holidays/pic` and `Holidays/video` instead of copying its subfolders. Off by default.
+
+## v1.9.2 — 2026-12-26
+
+### Fixed
+- Importing again a file with a `/` in its name no longer downloads it a second time when an older version had saved it under a shortened name.
+
+## v1.9.1 — 2026-12-26
+
+### Fixed
+- A MEGA folder or file with a `/` in its name (`Ann/Bea`) was saved as `Bea`. It is now `Ann_Bea`. Folders imported before keep their name.
+
+## v1.9.0 — 2026-12-25
+
+### Added
+- **Parallel downloads.** The server downloads 3 files at a time by default, 1 to 5 in Settings → "Parallel downloads". The setting did nothing since downloads moved to the background worker. It also applies to an import already running. Writes to a network folder stay one at a time.
+
+### Changed
+- The worker no longer reads the whole queue file again for every file, and rewrites it once per file instead of twice. This matters with thousands of files queued.
+- A file that MEGA refuses for good (blocked, deleted, access denied) is asked for once instead of three times.
+
+### Fixed
+- Files with the same name from different folders no longer share one temporary file.
+
+## v1.8.1 — 2026-12-25
+
+### Fixed
+- **Emoji, accents and styled letters** in MEGA names were shown as strings of wrong characters: mega.py reads names as latin-1 instead of UTF-8. An existing file list is corrected in place, without reading the account again, and earlier imports are still recognised.
+- New folders on disk get ordinary letters instead of styled ones, and searching for `telegram` also finds the styled spelling.
+
+### Added
+- `tools/fix_names.py`: renames the folders and files that 1.7.0 and 1.8.0 saved under garbled names.
+
+## v1.8.0 — 2026-12-25
+
+### Added
+- **No more full reload every day.** The account's file list is read in full once, then the plugin only asks MEGA for what changed, at most every 5 minutes. A new login to the same account keeps the list. If MEGA cannot say what changed, the list is read in full again.
+- **Free space check.** The import preview shows what will be downloaded and what is free. An import that does not fit is refused before it starts, and 1 GB is always kept free.
+- **MEGA's transfer limit is handled.** The import waits on the server and resumes by itself, keeping what was downloaded, instead of failing file after file. "Try now" skips the wait.
+- `tools/recover_overwritten.py`: downloads again the files that versions before 1.6.2 overwrote, from the queue file of that import.
+
+## v1.7.0 — 2026-12-25
+
+### Added
+- **Imported MEGA folders keep their own folder.** Importing `Holidays` saves it to `<destination>/Holidays/`, subfolders included, instead of mixing every file in the destination. On by default: Settings → "Create a folder for each imported MEGA folder". Files selected on their own still go straight into the destination.
+- Several folders at once each get their own. A different folder with the same name becomes `Holidays (2)`, and importing the same folder again goes back to its first place. The record is `.mega_import_folders.json` in the destination.
+
+### Changed
+- The scan, auto-tag, identify and tags after an import only cover the folders it wrote to.
+
+### Fixed
+- Files with the same name in the same MEGA folder: only one of them was imported.
+
+## v1.6.4 — 2026-12-25
+
+### Changed
+- **Much faster login on large accounts.** `Mega.login()` downloaded the entire account tree just to find the trash folder, then the first folder listing downloaded it again. Login no longer touches the tree. This, and not only MEGA's anti-bot check, is what made it take minutes.
+- **No more token to copy at login.** Another browser reuses the session already open on the Stash server. The token stays available under Settings → Session.
+- Clearer login messages: wrong password, blocked account, too many attempts.
+
+### Added
+- **Two-factor authentication.** Accounts that use it could not log in at all. The code is asked for when MEGA requires it.
+
+### Fixed
+- `Read timed out. (read timeout=160)` on large accounts: reading the file list now waits up to 10 minutes for MEGA (`MEGA_TREE_TIMEOUT`).
+- A network error while checking the stored session no longer logs you out.
+
+## v1.6.3 — 2026-12-25
+
+### Added
+- **Stash Ember colours.** With the Ember theme active, the MEGA page and its dialogs use its orange and black. Without it they stay MEGA red.
+
+### Fixed
+- **One stable "MEGA Import" shortcut in Stash Custom Links.** The button changed name at login, so its category and pin were lost.
+- **The plugin no longer restyles the rest of Stash.** Its CSS turned every primary button and progress bar of Stash red and changed the spacing of every form and dialog.
+- File rows in the import preview are aligned in columns again.
+- The session token was still printed to the console in two places at login.
+
+## v1.6.2 — 2026-12-25
+
+### Fixed
+- **Files with the same name no longer overwrite each other.** Imports are flattened into one folder, so `01.jpg` from two MEGA folders, or any two names without ASCII characters (`download.mp4`), ended up as a single file on disk while every row reported success. Each file now reserves its own name when it is queued; a clash gets the MEGA handle as a suffix (`01_<handle>.jpg`), which is stable across re-runs. An unrelated file already in the destination is not overwritten either.
+- **Tags, performers, studio and gallery only apply to the current import.** They were applied to everything ever imported into the destination folder. The step also waits for the scan job to end instead of a fixed 1.5 s.
+- **"Exclude images / videos" flags of existing libraries survive the auto-add.** The UI rewrote Stash's library list without having read those flags, which reset them all to off.
+- **The library list is never rewritten when it could not be read**, and a destination already inside a library path is no longer added a second time.
+- **A paused file keeps its partial past one hour.** Orphan cleanup deleted it, so resuming restarted from zero.
+- **The queue no longer hangs on a dead worker** whose PID is a zombie or was reused after a container restart (Linux).
+- **"Rename from folder" works for more than one file.** The names were dropped for multi-file imports.
+- **An expired MEGA session says so** and asks to log in again, instead of showing `unhandled error: ESID, ...`.
+- **The background worker respects the "auto-add to library" setting** and scans only the destination, not the whole library.
+
+### Security
+- The MEGA password and session token are no longer printed to the browser console.
+
 ## v1.6.1 — 2026-06-23
 
 ### Added

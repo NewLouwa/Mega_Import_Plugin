@@ -26,7 +26,7 @@
   pip install --break-system-packages --no-deps mega.py
   ```
 
-- **Hashcash proof-of-work**: MEGA's API returns HTTP 402 on first login and demands a SHA-256 PoW (~12 MB buffer hashed millions of times). The plugin solves it in pure Python with multi-threaded `hashlib` (which releases the GIL for large updates). On a 4-core box this takes 2–5 minutes the first time. The session token is then cached so subsequent logins skip it.
+- **Hashcash proof-of-work**: MEGA answers a password login with HTTP 402 and a small computation to solve, as an anti-bot check. The plugin solves it by itself, normally in under a second. The session is then cached, so later visits skip it.
 
 - **MAC verification bug in `mega.py`**: many files trip a false-positive `Mismatched mac` error after a successful download. The plugin recovers automatically — finds the orphan temp file in `/tmp/megapy_*` matching the expected size, moves it into place, marks the row as `✓ (mac-skipped)`. The bytes are correct in 99 % of cases.
 
@@ -92,8 +92,8 @@ A red MEGA logo appears in the navbar (top-right). Click it to log in.
 ### Login
 
 Two modes:
-- **Email + password**: solves Hashcash PoW (~3 min wait), then shows your **session token** — copy it somewhere safe.
-- **Session token**: instant login on subsequent runs.
+- **Email + password**: takes a few seconds. If the account uses two-factor authentication, the code is asked for next. The first folder listing then reads the whole account once, which can take a few minutes.
+- **Session token**: optional, to log in without the password. Copy it from Settings → Session.
 
 ### Default destination
 
@@ -104,10 +104,12 @@ Imports land in `~/.stash/mega_imports/` — a subfolder of Stash's config dir, 
 
 You can override it per-import via Settings → Import destination.
 
+A MEGA folder is saved in a folder of the same name there, with its subfolders (`<destination>/Holidays/Day 1/…`). A different folder with the same name becomes `Holidays (2)`. Turn off "Create a folder for each imported MEGA folder" in Settings to put all files straight into the destination. "Sort those folders into pic and video" replaces the MEGA subfolders by `Holidays/pic` and `Holidays/video`; it is off by default.
+
 ### Auto-pipeline (Settings → Stash integration)
 
 By default each successful import triggers:
-1. `metadataScan` on the destination
+1. `metadataScan` on the folders the import wrote to
 2. `metadataAutoTag` (filename → existing performers/tags/studios)
 3. `metadataIdentify` against TPDB + StashDB stashboxes (scenes only)
 
@@ -119,9 +121,9 @@ Toggle any off if you don't want it. Configure stashbox API keys under **Stash �
 
 | Cache | Where | TTL | Why |
 |---|---|---|---|
-| Full MEGA tree | `<tmp>/.mega_tree.sqlite` (server, SQLite index) | 24 h | `mega.py.get_files()` fetches the entire account tree (slow on multi-TB accounts); indexed once so each list/find/download is an indexed query, not a full re-parse |
+| Full MEGA tree | `<tmp>/.mega_tree.sqlite` (server, SQLite index) | kept, updated every 5 min | the full read fetches the entire account tree (slow on multi-TB accounts); indexed once so each list/find/download is an indexed query, not a full re-parse |
 | Per-folder listing | `localStorage` `mega-import:path-cache` (browser) | 1 h since last use | Stale-while-revalidate so navigation feels instant |
-| Session token | `/tmp/.mega_session.json` (server) | until logout | Skips the 3-min Hashcash PoW |
+| Session token | `/tmp/.mega_session.json` (server) | until logout | Skips the password login |
 
 Clear them via Settings panel buttons or `Disconnect`.
 
@@ -133,7 +135,7 @@ Clear them via Settings panel buttons or `Disconnect`.
 
 | Action | Timeout |
 |---|---|
-| `login` | 10 min (Hashcash) |
+| `login` | 10 min |
 | `list` / `find` / `preview` | 15 min (covers the one-time tree fetch + index ingest) |
 | `download` | **no wall-clock timeout** — a stall guard aborts only after ~3 min of zero new bytes (see below) |
 
@@ -141,7 +143,7 @@ Downloads now run in the **background queue** (`enqueue`), and the UI polls `que
 
 ### Concurrency
 
-The background worker downloads **sequentially** (NFS-safe). The UI's `concurrency` setting (default 1, cap `MAX_CONCURRENCY = 5`) is retained for the legacy direct-download path; NFS writes are serialized server-side regardless.
+The background worker downloads several files at a time: 3 by default, 1 to 5 in Settings → "Parallel downloads". The number is stored in the queue (`parallel`), so a change applies to an import already running. Writes to a network folder are serialized whatever the number. When MEGA announces its transfer limit, no new file is started until it is over.
 
 ## Debugging
 
@@ -170,7 +172,7 @@ DevTools console — every line prefixed `[mega-import]`. Includes: render with 
 python -m unittest test_mega_import
 ```
 
-66 tests, all should pass. Covers MEGA base64, Hashcash threshold, parse-header, `_gencash` (rebuilds the 12 MB buffer + verifies SHA-256), session token round-trip in both `bytes` and `uint32-list` shapes, the SQLite tree index (ingest/resolve/children/collect/freshness), NFS detection, and the fsync-paced publish.
+109 tests, all should pass. Covers MEGA base64, Hashcash threshold, parse-header, `_gencash` (rebuilds the 12 MB buffer + verifies SHA-256), session token round-trip in both `bytes` and `uint32-list` shapes, the SQLite tree index (ingest/resolve/children/collect/freshness), NFS detection, and the fsync-paced publish.
 
 ## Roadmap (post-v1)
 
@@ -181,7 +183,6 @@ Still deferred:
 | Feature | Why not yet | Effort |
 |---|---|---|
 | **Real per-file MEGA progress** (instead of temp-file size polling) | Would require monkey-patching `mega.py.download_file` to report chunk-level progress to a status file. Current polling is good enough; tilde marker (`~`) shows when bar is estimated vs measured. | M |
-| **Parallel downloads in the background worker** | The detached worker is sequential (NFS-safe). NFS writes are already serialized via the publish lock, so the worker could run N downloads in parallel; needs per-item progress + careful backpressure. | M |
 | **Incremental tree sync** | First browse fetches the full account tree (MEGA sends it all at once). MEGA exposes a sequence number (`sn`) for deltas; persisting the index and syncing only changes would avoid the periodic full fetch. | M |
 | **Group/series creation from a folder of scenes** | UI hook is in the preview modal but the plumbing isn't wired (Stash's `Group` entity needs explicit member ordering, which we'd have to infer from filenames). | S |
 | **LocalVisage face recognition** | Requires Python 3.10 + DeepFace + ~3 GB of ML deps; the official Stash Alpine image is on Python 3.12. Workaround: rebuild Stash on a `python:3.10-slim` Debian base (the LocalVisage repo ships a Dockerfile that does exactly this). Not part of this plugin. | L (new image, downtime) |
@@ -219,7 +220,7 @@ Stash → spawns Python subprocess → mega_import.py
 
 State files (in the host temp dir; `/tmp` on Linux, `%TEMP%` on Windows):
 - `.mega_session.json` — `{sid, master_key}` (uint32 list or raw bytes)
-- `.mega_tree.sqlite` — full file tree, indexed (auto-expires after 24 h)
+- `.mega_tree.sqlite` — full file tree, indexed (updated with what changed on MEGA)
 - `mega_queue.json` (+ `.worker.log`) — background download queue + worker output
 - `mega_stage/` — local staging dir for NFS-safe publish (network dests only)
 - `megapy_*` — in-flight or orphaned downloads

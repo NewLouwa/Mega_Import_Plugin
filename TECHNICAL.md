@@ -75,7 +75,7 @@ SHA-256([nonce_be] + [token_bytes × 262144])[0:4] ≤ threshold(easiness)
 
 `threshold(e) = (((e & 63) << 1) + 1) << ((e >> 6) * 7 + 3)`.
 
-Implemented in `_gencash()` using `threading` workers. `hashlib` releases the GIL during large `update()` calls, so threads run in genuine parallel. Each nonce attempt SHA-256-hashes the full ~12 MB buffer and a login challenge routinely needs tens-to-hundreds of thousands of attempts, so the only lever is core count — the solver uses **all** logical CPUs (override with `MEGA_HASHCASH_THREADS`). The nonce is at the *front* of the buffer, so SHA-256's Merkle–Damgård chaining forbids precomputing the constant tail: every attempt genuinely re-hashes all 12 MB, there is no algorithmic shortcut. It logs the solve time + thread count to stderr. The session token cached in `/tmp/.mega_session.json` makes this a one-time cost — `list`/`download`/`whoami` reuse the SID and never re-solve.
+Implemented in `_gencash()` using `threading` workers. `hashlib` releases the GIL during large `update()` calls, so threads run in genuine parallel. Each nonce attempt SHA-256-hashes the full ~12 MB buffer and the number of attempts depends on the easiness MEGA sends (192, about 256 attempts, on real logins in December 2026: well under a second on 8 cores). The solver uses **all** logical CPUs (override with `MEGA_HASHCASH_THREADS`). The nonce is at the *front* of the buffer, so SHA-256's Merkle–Damgård chaining forbids precomputing the constant tail: every attempt genuinely re-hashes all 12 MB, there is no algorithmic shortcut. It logs the solve time + thread count to stderr. The session token cached in `/tmp/.mega_session.json` makes this a one-time cost — `list`/`download`/`whoami` reuse the SID and never re-solve.
 
 ## Resumable download (`_resumable_download`) + MAC
 
@@ -105,10 +105,10 @@ Flow:
 
 1. **`enqueue`** expands the requested paths to individual files (via the SQLite index), appends them to a queue JSON (`MEGA_QUEUE_FILE`, default `<tmp>/mega_queue.json`), and calls `_ensure_worker()`.
 2. **`_ensure_worker`** checks the recorded `worker_pid` for liveness (`_pid_alive`, `OpenProcess`+`STILL_ACTIVE` on Windows / `os.kill(pid,0)` on POSIX) under a flock; if none is running it **spawns a detached worker** — `subprocess.Popen([python, mega_import.py])` fed `{"action":"__worker"}` on stdin, with `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` (Windows) or `start_new_session=True` (POSIX). Being detached, it is **not** a child of the request subprocess, so Stash can't kill it.
-3. **The worker loop** claims the next `pending` item under the flock, marks it `downloading`, runs it through the same `_download_one()` (staging, resume, retry, MAC-rescue), records the result, and repeats until the queue drains. Queue writes are atomic (`.tmp` → `os.replace`).
+3. **The worker loop** keeps up to `parallel` files in flight (stored in the queue, default 3, max 5). One thread owns the queue: under the flock it records what finished and claims the next `pending` items in a single write. Each download runs `_download_one()` (staging, resume, retry) in a thread pool, with its own copy of the MEGA session for the request numbers. The same MEGA file is never downloaded twice at once, since it has one partial file, and a file only joins the others if all of them fit in the temporary folder. The worker keeps the parsed queue in memory and reads the file again only when another process changed it. Queue writes are atomic (`.tmp` → `os.replace`).
 4. **On drain** the worker calls `_post_import()` — it reads the current library paths, adds any missing destinations, and triggers `metadataScan`, all via Stash's GraphQL using the `server_connection` (scheme/port/session cookie) captured in `main()`. So imports land in the library with no UI open.
 
-The UI (`downloadFiles`) just `enqueue`s, then polls `queue_status` to drive the progress bar; it filters by the returned `ids` so it only tracks its own batch. Metadata enrichment (auto-tag / identify / generate) still runs browser-side when open. Worker concurrency is sequential (NFS-safe). The detached-worker primitives (`DETACHED_PROCESS`, `start_new_session`, `/proc`-free liveness) are all guarded so the module imports on any platform.
+The UI (`downloadFiles`) just `enqueue`s, then polls `queue_status` to drive the progress bar; it filters by the returned `ids` so it only tracks its own batch. Metadata enrichment (auto-tag / identify / generate) still runs browser-side when open.  The detached-worker primitives (`DETACHED_PROCESS`, `start_new_session`, `/proc`-free liveness) are all guarded so the module imports on any platform.
 
 **Per-file control.** `queue_control {id, op}` sets a `pause`/`cancel` flag on a queue item; the worker passes a `stop_check` into `_download_one`/`_resumable_download` that reads that flag between chunks (~every 1.5 s) and raises `_DownloadPaused`/`_DownloadCancelled`. Pause flushes and keeps the partial (so resume continues from it); cancel deletes the partial. A `pending` item is paused/cancelled directly; `resume` re-queues it (`pending`) and respawns the worker. The UI renders the live queue items (with `handle`), and `temp_progress` reports each partial's `handle` so a row's byte progress maps to its exact partial.
 
@@ -118,7 +118,7 @@ A full import once froze the whole host. Root cause: mega.py downloads to a loca
 
 Fix, in `_download_one()` / `_publish()`:
 
-1. **Local staging** — when the dest is a network filesystem, mega.py downloads into a local staging dir (`MEGA_STAGING_DIR`, default `<tmp>/mega_stage`) on the fast local disk. Parallel downloads never touch NFS.
+1. **Local staging** — when the dest is a network filesystem, mega.py downloads into a local staging dir (`MEGA_STAGING_DIR`, default `<tmp>/mega_stage`) on the fast local disk, each under its MEGA handle since files of different folders often share a name. Parallel downloads never touch NFS.
 2. **Serialized + fsync-paced publish** — `_publish()` moves each staged file to the dest **one at a time across all concurrent download *processes*** (a `fcntl.flock` lockfile — each download is a separate `python mega_import.py` process, so the lock must be cross-process). It copies in 16 MB chunks and `os.fdatasync`s every 128 MB so dirty pages stay bounded, then `os.replace`s a `.part` sidecar → atomic publish (Stash never scans a half-written file). Optional MB/s cap via `MEGA_PUBLISH_BWLIMIT`.
 3. **Backpressure** — before each download, `_await_staging_capacity()` blocks while staged-but-unpublished bytes exceed `MEGA_MAX_STAGED_BYTES` (8 GB), so parallel downloads can't outrun the publisher and fill the local disk.
 4. **Auto-detect** — `_is_network_fs()` parses `/proc/mounts` (Linux only). On a **local-disk dest** (or any non-Linux host) staging is skipped entirely — download straight to dest, the original fast path, zero penalty. Force/disable with `MEGA_STAGING=force|off`.
@@ -135,7 +135,9 @@ Instead the tree is ingested **once** into a local SQLite file (`_tree_ingest`),
 - Plaintext fields (structure, sizes) come straight from the API; **names are decrypted once at ingest** and stored, so search is an indexed `LIKE` and recursive folder size/count (`rcount`/`rsize`) are precomputed in one pass.
 - `node_json` (the decrypted key/iv/meta_mac) is stored per **file** so downloads need no re-fetch.
 - Ingest is **serialized across processes** (the same flock used by publish) and published atomically (`<db>.building` → `os.replace`), so concurrent download tasks never double-fetch or read a half-built index.
-- Keyed by `sid` with a long TTL (`MEGA_TREE_TTL`, default 24 h) since re-fetching is expensive.
+- Keyed by account (a hash of the master key), so a new login keeps it.
+
+**Updates.** A full read also returns `sn`, the server's sequence number, stored in `meta`. When the index is older than `MEGA_TREE_SYNC` (5 min), `_tree_changes` asks the `/sc` endpoint, as MEGA's own apps do, for the change packets since `sn`, and `_tree_apply` replays them in one transaction: `t` (new nodes, or the second half of a move), `d` (deletion, or the first half of a move with `m: 1`), `u` (rename). Paths and folder totals are adjusted along the ancestors only. Anything else that could change the tree (folders shared by others, a refused `sn`, an unreadable name) falls back to a full read. When MEGA can't be reached, the last index is used for up to `MEGA_TREE_TTL`.
 
 Result on a 724k-node / 12 TB account: per-click navigation **6.7 s → ~85 ms (root) / ~15 ms (subfolders)**. The one-time fetch+ingest (~220 s) is unchanged in nature (MEGA sends the whole tree) but paid far less often.
 
@@ -146,7 +148,10 @@ Result on a 724k-node / 12 TB account: per-click navigation **6.7 s → ~85 ms (
 | `MEGA_IMPORT_DEST` | `<stash-config>/mega_imports` | Override download destination |
 | `MEGA_SESSION_FILE` | `<tmp>/.mega_session.json` | Override session-cache path |
 | `MEGA_TREE_DB` | `<tmp>/.mega_tree.sqlite` | Override tree-index DB path |
-| `MEGA_TREE_TTL` | `86400` (24 h) | Tree-index freshness before re-fetch |
+| `MEGA_TREE_SYNC` | `300` (5 min) | How long the index is used before asking MEGA for changes |
+| `MEGA_TREE_TTL` | `86400` (24 h) | How long the index may be used while MEGA can't be reached |
+| `MEGA_TREE_TIMEOUT` | `600` (10 min) | Longest wait for the full tree |
+| `MEGA_MIN_FREE_BYTES` | `1073741824` (1 GB) | Disk space an import never uses |
 | `MEGA_QUEUE_FILE` | `<tmp>/mega_queue.json` | Background download-queue file path |
 | `MEGA_PARTIALS_DIR` | `<tmp>/mega_partials` | Where resumable-download partial blobs are kept |
 | `MEGA_HASHCASH_THREADS` | all logical CPUs | PoW solver thread count |
@@ -175,7 +180,7 @@ Tested with: emoji-only filenames, mixed RTL+LTR, unbroken 300-char names, `..` 
 | Cache | TTL | Why this number |
 | --- | --- | --- |
 | Browser path cache | 1 h since last use | Long enough to survive a full browsing session; short enough that returning the next day re-fetches |
-| Server tree index (SQLite) | 24 h (`MEGA_TREE_TTL`) | `mega.py.get_files()` walks the entire account; on a 12 TB / 724k-node account the fetch is ~3 min — too slow to repeat often, so the index lives a full day |
+| Server tree index (SQLite) | updated with changes every 5 min (`MEGA_TREE_SYNC`) | `mega.py.get_files()` walks the entire account; on a 12 TB / 724k-node account the fetch is ~3 min — too slow to repeat, so it is done once |
 | Server session | until explicit logout | Hashcash PoW takes 3-5 min; never expire automatically |
 
 Both browser + server caches are scoped by user (the server cache key includes the MEGA `sid`).
