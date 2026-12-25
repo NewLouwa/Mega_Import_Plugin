@@ -869,9 +869,13 @@ class TestQueueStateMachine(unittest.TestCase):
         import os
         tree = {"root": {"h": "root", "t": 2, "a": {"n": "Cloud Drive"}}}
         for path, (handle, size) in files.items():
-            folder, name = path.strip("/").split("/")
-            tree[folder] = {"h": folder, "t": 1, "p": "root", "a": {"n": folder}}
-            tree[handle] = {"h": handle, "t": 0, "p": folder, "a": {"n": name}, "s": size}
+            *folders, name = path.strip("/").split("/")
+            parent = "root"
+            for i, folder in enumerate(folders):
+                h = "/".join(folders[:i + 1])
+                tree[h] = {"h": h, "t": 1, "p": parent, "a": {"n": folder}}
+                parent = h
+            tree[handle] = {"h": handle, "t": 0, "p": parent, "a": {"n": name}, "s": size}
         db = str(Path(self.tmpdir) / "tree.sqlite")
         with patch.dict(os.environ, {"MEGA_TREE_DB": db}):
             self.mi._tree_ingest(tree, "sid")
@@ -889,6 +893,48 @@ class TestQueueStateMachine(unittest.TestCase):
         # Importing them again reuses the same names, so nothing is refetched.
         for it in self._enqueue(files).values():
             self.assertIn(it["fname"], ("01.jpg", "01_h2.jpg"))
+
+    # --- imported MEGA folders are recreated under the destination ----------
+    def _places(self, files, **args):
+        got = self._enqueue(files, **args)
+        return {h: str(Path(it["dest"]).relative_to(Path(self.tmpdir).resolve())) for h, it in got.items()}
+
+    def test_each_folder_keeps_its_tree(self):
+        files = {"/a/Trip/01.jpg": ("h1", 4), "/a/Trip/Day 1/01.jpg": ("h2", 4),
+                 "/\u00c9t\u00e9/x.jpg": ("h3", 4), "/a/loose.jpg": ("h4", 4)}
+        got = self._enqueue(files, folder_roots=["/a/Trip", "/\u00c9t\u00e9"])
+        base = Path(self.tmpdir).resolve()
+        self.assertEqual({h: it["dest"] for h, it in got.items()}, {
+            "h1": str(base / "Trip"), "h2": str(base / "Trip" / "Day 1"),
+            "h3": str(base / "\u00c9t\u00e9"), "h4": str(base)})
+        self.assertEqual((got["h1"]["fname"], got["h2"]["fname"]), ("01.jpg", "01.jpg"))
+        self.assertEqual(got["h2"]["scan_path"], str(base / "Trip"))
+        self.assertEqual(got["h2"]["dest_root"], str(base))
+
+    def test_same_named_folders_stay_apart_and_reimport_goes_back(self):
+        a, b = {"/a/Trip/1.jpg": ("h1", 4)}, {"/b/trip/1.jpg": ("h2", 4)}
+        self.assertEqual(self._places({**a, **b}, folder_roots=["/a/Trip", "/b/trip"]),
+                         {"h1": "Trip", "h2": "trip (2)"})
+        self._write([])  # a later import, on its own
+        self.assertEqual(self._places(b, folder_roots=["/b/trip"]), {"h2": "trip (2)"})
+
+    def test_folder_names_cannot_leave_the_destination(self):
+        for bad in ("..", ".", "...", "", "/", "a/../..", "\x00", " . "):
+            name = self.mi._safe_dirname(bad)
+            self.assertTrue(name and "/" not in name and name not in (".", ".."), (bad, name))
+        self.assertEqual(self.mi._safe_dirname("\U0001f51e S01: part?"), "\U0001f51e S01_ part_")
+        self.assertLessEqual(len(self.mi._safe_dirname("\U0001f51e" * 200).encode()), 200)
+
+    def test_duplicate_names_in_one_folder_are_all_imported(self):
+        tree_files = {"/a/x.jpg": ("h1", 1), "/a/y.jpg": ("h2", 1)}
+        real = self.mi._tree_ingest
+
+        def same_name(tree, sid):
+            tree["h2"]["a"]["n"] = "x.jpg"
+            return real(tree, sid)
+        with patch.object(self.mi, "_tree_ingest", side_effect=same_name):
+            got = self._enqueue(tree_files, paths=["/a/x.jpg", "/a/x.jpg"])
+        self.assertEqual({h: it["fname"] for h, it in got.items()}, {"h1": "x.jpg", "h2": "x_h2.jpg"})
 
     def test_enqueue_non_ascii_names_stay_distinct(self):
         got = self._enqueue({"/a/\u65e5.mp4": ("h1", 1), "/a/\u672c.mp4": ("h2", 1)})

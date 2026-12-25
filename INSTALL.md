@@ -104,10 +104,12 @@ Imports land in `~/.stash/mega_imports/` — a subfolder of Stash's config dir, 
 
 You can override it per-import via Settings → Import destination.
 
+A MEGA folder is saved in a folder of the same name there, with its subfolders (`<destination>/Holidays/Day 1/…`). A different folder with the same name becomes `Holidays (2)`. Turn off "Create a folder for each imported MEGA folder" in Settings to put all files straight into the destination.
+
 ### Auto-pipeline (Settings → Stash integration)
 
 By default each successful import triggers:
-1. `metadataScan` on the destination
+1. `metadataScan` on the folders the import wrote to
 2. `metadataAutoTag` (filename → existing performers/tags/studios)
 3. `metadataIdentify` against TPDB + StashDB stashboxes (scenes only)
 
@@ -170,7 +172,7 @@ DevTools console — every line prefixed `[mega-import]`. Includes: render with 
 python -m unittest test_mega_import
 ```
 
-87 tests, all should pass. Covers MEGA base64, Hashcash threshold, parse-header, `_gencash` (rebuilds the 12 MB buffer + verifies SHA-256), session token round-trip in both `bytes` and `uint32-list` shapes, the SQLite tree index (ingest/resolve/children/collect/freshness), NFS detection, and the fsync-paced publish.
+91 tests, all should pass. Covers MEGA base64, Hashcash threshold, parse-header, `_gencash` (rebuilds the 12 MB buffer + verifies SHA-256), session token round-trip in both `bytes` and `uint32-list` shapes, the SQLite tree index (ingest/resolve/children/collect/freshness), NFS detection, and the fsync-paced publish.
 
 ## Roadmap (post-v1)
 

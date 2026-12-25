@@ -1107,10 +1107,78 @@ def _slugify_filename(name):
     return out
 
 
+def _safe_dirname(name):
+    """One folder name from MEGA, usable on Linux and through a Windows share.
+
+    Accents and emoji are kept.  "..", separators and hidden names cannot get
+    through, so the result always stays below the import destination.
+    """
+    import re, unicodedata
+    name = unicodedata.normalize("NFC", str(name or ""))
+    name = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]+', "_", name).strip().lstrip(".")
+    # Most filesystems allow 255 bytes per name; cut without splitting a character.
+    name = name.encode("utf-8", "ignore")[:200].decode("utf-8", "ignore").rstrip(". ")
+    return name or "folder"
+
+
+def _split_root(file_path, roots):
+    """(imported MEGA folder the file belongs to, its subfolders as safe names).
+    ("", []) when it is in none.  With a folder and its own subfolder both
+    selected, the outer one wins so that the tree stays in one piece."""
+    root = min((r for r in roots if file_path.startswith(r + "/")), key=len, default="")
+    inside = file_path[len(root) + 1:].split("/")[:-1] if root else []
+    return root, [_safe_dirname(p) for p in inside if p]
+
+
+# In the destination itself, so it survives restarts and plugin updates.
+_FOLDER_MAP = ".mega_import_folders.json"
+
+
+def _reserve_folders(dest, wanted):
+    """Local folder name for each imported MEGA folder: {path: name}.
+
+    `wanted` is {MEGA path: folder handle}.  Two different folders with the same
+    name must not be mixed, so the second becomes "Name (2)", while importing
+    the same folder again has to land in the same place.  That needs a record:
+    {local name: handle}, kept in the destination.
+    """
+    path = Path(dest) / _FOLDER_MAP
+    try:
+        known = json.loads(path.read_text(encoding="utf-8"))
+        known = known if isinstance(known, dict) else {}
+    except (OSError, ValueError):
+        known = {}
+    by_handle = {h: n for n, h in known.items()}
+    taken = {n.casefold() for n in known}
+    out, changed = {}, False
+    for remote, handle in sorted(wanted.items()):
+        name = by_handle.get(handle)
+        if name is None:
+            base = name = _safe_dirname(remote.rsplit("/", 1)[-1])
+            n = 2
+            while name.casefold() in taken:
+                name = f"{base} ({n})"
+                n += 1
+            known[name] = handle
+            by_handle[handle] = name
+            taken.add(name.casefold())
+            changed = True
+        out[remote] = name
+    if changed:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(known, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as e:
+            print(f"[mega-import] cannot save {path}: {e}", file=sys.stderr)
+    return out
+
+
 def _unique_filename(raw_name, handle, size, dest_path, claims):
     """Slugified filename that can't clobber a DIFFERENT file in dest_path.
 
-    Imports are flattened into one folder and slugs drop non-ASCII characters,
+    Imports can share one folder and slugs drop non-ASCII characters,
     so distinct MEGA files often want the same name ("01.jpg" in two folders,
     any all-emoji name -> "download.mp4").  The second one gets its MEGA handle
     appended, which stays stable when the same import is re-run.
@@ -1828,10 +1896,12 @@ def action_enqueue(args):
     # Mirrors the UI's "auto-add to library" setting for the detached worker.
     add_library = args.get("add_library") is not False
     dest_abs = str(Path(dest).expanduser().resolve())
+    # MEGA folders to recreate under the destination; none = everything flat.
+    roots = ["/" + str(r).strip("/") for r in args.get("folder_roots") or [] if str(r).strip("/")]
 
     m = _get_mega()
     conn = _get_tree(m)
-    new_items, errors = [], []
+    new_items, errors, seen, root_handles = [], [], set(), {}
     try:
         for remote in paths:
             if not remote.startswith("/"):
@@ -1846,12 +1916,23 @@ def action_enqueue(args):
             if is_folder:
                 files = [(r["handle"], r["path"], r["size"]) for r in _db_collect_files(conn, handle)]
             else:
-                fr = conn.execute("SELECT handle, path, size FROM nodes WHERE handle=?", (handle,)).fetchone()
-                files = [(fr["handle"], fr["path"], fr["size"])] if fr else []
+                # MEGA allows several files with the same name in one folder:
+                # they share this path, and all of them are wanted.
+                files = [(r["handle"], r["path"], r["size"]) for r in conn.execute(
+                    "SELECT handle, path, size FROM nodes WHERE path=? AND type=0", (remote.rstrip("/"),))]
             single = (len(paths) == 1 and not is_folder)
             for fh, fp, sz in files:
+                if fh in seen:
+                    continue
+                seen.add(fh)
+                root, sub = _split_root(fp, roots)
+                if root and root not in root_handles:
+                    root_handles[root] = _db_resolve(conn, root)[0]
                 new_items.append({
-                    "handle": fh, "path": fp, "size": sz, "dest": dest_abs,
+                    "handle": fh, "path": fp, "size": sz,
+                    "dest": dest_abs, "folder": (root, sub),
+                    # What to scan afterwards, and what may become a library path.
+                    "scan_path": dest_abs, "dest_root": dest_abs,
                     "dest_filename": (forced_name if single else None) or renames.get(fp),
                     "add_library": add_library,
                     "status": "pending", "error": None, "saved_as": None, "added_at": _now(),
@@ -1869,14 +1950,20 @@ def action_enqueue(args):
         # Reserve a distinct filename per file, against this batch and whatever
         # is already queued for the same destination.  Sorted so that re-running
         # the same import hands out the same names.
-        claims = {
-            it["fname"].lower(): it.get("handle") for it in q["items"]
-            if it.get("fname") and it.get("dest") == dest_abs and it.get("status") != "cancelled"
-        }
+        names = _reserve_folders(dest_abs, root_handles) if root_handles else {}
+        for it in new_items:
+            root, sub = it.pop("folder")
+            if root:
+                it["scan_path"] = os.path.join(dest_abs, names[root])
+                it["dest"] = os.path.join(it["scan_path"], *sub)
+        claims = {}
+        for it in q["items"]:
+            if it.get("fname") and it.get("status") != "cancelled":
+                claims.setdefault(it.get("dest"), {})[it["fname"].lower()] = it.get("handle")
         for it in sorted(new_items, key=lambda i: (i["path"], i["handle"])):
             it["fname"] = _unique_filename(
                 it["dest_filename"] or it["path"].rsplit("/", 1)[-1],
-                it["handle"], it["size"], Path(dest_abs), claims)
+                it["handle"], it["size"], Path(it["dest"]), claims.setdefault(it["dest"], {}))
         nxt = int(q.get("next_id") or 0)
         stamp = int(_now())
         for it in new_items:
@@ -2234,9 +2321,10 @@ def _worker_loop(server_connection):
             except Exception as e:
                 res = {"status": "error", "error": f"{type(e).__name__}: {str(e)[:400]}"}
             if res is not None and res.get("status") == "ok":
-                dests.add(item["dest"])
+                # Entries queued before 1.7.0 only have "dest".
+                dests.add(item.get("scan_path") or item["dest"])
                 if item.get("add_library") is not False:
-                    add_dests.add(item["dest"])
+                    add_dests.add(item.get("dest_root") or item["dest"])
             with _publish_lock(_queue_lock_dir()):
                 q = _load_queue()
                 for it in q["items"]:

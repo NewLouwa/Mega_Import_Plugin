@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.7.0 — 2026-12-25
+
+### Added
+- **Imported MEGA folders keep their own folder.** Importing `Holidays` saves it to `<destination>/Holidays/`, subfolders included, instead of mixing every file in the destination. On by default: Settings → "Create a folder for each imported MEGA folder". Files selected on their own still go straight into the destination.
+- Several folders at once each get their own. A different folder with the same name becomes `Holidays (2)`, and importing the same folder again goes back to its first place. The record is `.mega_import_folders.json` in the destination.
+
+### Changed
+- The scan, auto-tag, identify and tags after an import only cover the folders it wrote to.
+
+### Fixed
+- Files with the same name in the same MEGA folder: only one of them was imported.
+
 ## v1.6.4 — 2026-12-25
 
 ### Changed

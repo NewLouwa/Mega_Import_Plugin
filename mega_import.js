@@ -40,6 +40,7 @@
     pageSize: 10,
     defaultSort: "size_asc",
     autoAddToLibrary: true,
+    keepFolders: true, // recreate imported MEGA folders under the destination
     generateAfterScan: false,
     autoTagAfterImport: true,
     identifyAfterImport: true,
@@ -637,7 +638,7 @@
 
     // After scan completes, find the just-imported items by path and apply
     // tags/performers/studio + optionally create a gallery.
-    async applyPostImportMetadata({ destPath, savedFiles, scanJob, tags, performers, studio, galleryTitle, makeGallery }) {
+    async applyPostImportMetadata({ scanPaths, savedFiles, scanJob, tags, performers, studio, galleryTitle, makeGallery }) {
       const summary = { tags: [], performers: [], studio: null, gallery: null, taggedImages: 0, taggedScenes: 0, errors: [] };
 
       const tagIds = (await this._resolveOrCreate(tags || [], FIND_TAGS, "tags", TAG_CREATE)).map(x => x.id);
@@ -654,22 +655,27 @@
       // The rows only exist once the scan has run.
       await this._waitForJob(scanJob);
 
-      // The path filter returns everything ever imported into this folder, so
+      // The path filter returns everything ever imported into these folders, so
       // keep only the files of THIS import; otherwise its tags and studio would
       // be applied to all the earlier ones too.
       const norm = (p) => String(p || "").replace(/[\\/]+/g, "/");
-      const mine = new Set((savedFiles || []).map(f => norm(destPath + "/" + f)));
+      const mine = new Set((savedFiles || []).map(norm));
       const isMine = (o) => (o.files || []).some(f => mine.has(norm(f.path)));
       let imageIds = [];
       let sceneIds = [];
-      try {
-        const ir = await this._client.query({ query: FIND_IMAGES_BY_PATH, variables: { path: destPath }, fetchPolicy: "network-only" });
-        imageIds = ((ir.data.findImages && ir.data.findImages.images) || []).filter(isMine).map(i => i.id);
-      } catch (e) { logError("findImages", e); summary.errors.push("find images: " + (e.message || e)); }
-      try {
-        const sr = await this._client.query({ query: FIND_SCENES_BY_PATH, variables: { path: destPath }, fetchPolicy: "network-only" });
-        sceneIds = ((sr.data.findScenes && sr.data.findScenes.scenes) || []).filter(isMine).map(s => s.id);
-      } catch (e) { logError("findScenes", e); summary.errors.push("find scenes: " + (e.message || e)); }
+      for (const path of scanPaths) {
+        try {
+          const ir = await this._client.query({ query: FIND_IMAGES_BY_PATH, variables: { path }, fetchPolicy: "network-only" });
+          imageIds.push(...((ir.data.findImages && ir.data.findImages.images) || []).filter(isMine).map(i => i.id));
+        } catch (e) { logError("findImages", e); summary.errors.push("find images: " + (e.message || e)); }
+        try {
+          const sr = await this._client.query({ query: FIND_SCENES_BY_PATH, variables: { path }, fetchPolicy: "network-only" });
+          sceneIds.push(...((sr.data.findScenes && sr.data.findScenes.scenes) || []).filter(isMine).map(s => s.id));
+        } catch (e) { logError("findScenes", e); summary.errors.push("find scenes: " + (e.message || e)); }
+      }
+      // The filter for "Trip" also matches "Trip (2)": drop the repeats.
+      imageIds = [...new Set(imageIds)];
+      sceneIds = [...new Set(sceneIds)];
 
       const updateInput = {};
       if (tagIds.length)  updateInput.tag_ids       = { mode: "ADD", ids: tagIds };
@@ -779,6 +785,7 @@
       const renames = {};
       paths.forEach(p => { if (p && p.destFilename) renames[p.path] = p.destFilename; });
       if (Object.keys(renames).length) enqArgs.dest_filenames = renames;
+      if (options.folderRoots && options.folderRoots.length) enqArgs.folder_roots = options.folderRoots;
       enqArgs.add_library = options.autoAddToLibrary !== false;
 
       const enq = await this._runTask("enqueue", enqArgs);
@@ -788,7 +795,7 @@
       const enqErrors = (enq && enq.errors) || [];
 
       let allItems = [];
-      let resolvedDest = destOverride || null;
+      let resolvedDest = null; // absolute path, known from the queued items
       let deadPolls = 0;
 
       // Poll until our enqueued items are all terminal (or the user aborts, or
@@ -806,7 +813,7 @@
           catch (e) { await sleep(2000); continue; }
 
           const mine = (st.items || []).filter(it => idset.has(it.id));
-          if (mine.length && mine[0].dest && !resolvedDest) resolvedDest = mine[0].dest;
+          if (mine.length && !resolvedDest) resolvedDest = mine[0].dest_root || mine[0].dest;
           const active = mine.filter(it => it.status === "pending" || it.status === "downloading");
           const downloading = mine.find(it => it.status === "downloading");
           if (onProgress) onProgress({
@@ -841,11 +848,13 @@
 
       // Record history for every resolved item.
       allItems.forEach(it => HistoryStore.record([{
-        path: it.path, dest: resolvedDest, status: it.status,
+        path: it.path, dest: it.dest || resolvedDest || destOverride, status: it.status,
         ts: Date.now(), error: it.error || null,
       }]));
 
       const ok = allItems.filter(i => i.status === "ok");
+      // Only the folders this import wrote to, not the whole destination.
+      const scanPaths = [...new Set(ok.map(i => i.scan_path || i.dest).filter(Boolean))];
 
       // Optionally make sure the dest is registered as a Stash library path.
       // Otherwise metadataScan silently does nothing for paths outside any library.
@@ -865,7 +874,7 @@
         try {
           const sr = await this._client.mutate({
             mutation: METADATA_SCAN,
-            variables: { input: { paths: [resolvedDest] } },
+            variables: { input: { paths: scanPaths } },
           });
           scanJob = sr && sr.data && sr.data.metadataScan;
         } catch (e) {
@@ -892,7 +901,7 @@
           const r = await this._client.mutate({
             mutation: METADATA_AUTOTAG,
             // "*" = include all known performers/studios/tags as match candidates.
-            variables: { input: { paths: [resolvedDest], performers: ["*"], studios: ["*"], tags: ["*"] } },
+            variables: { input: { paths: scanPaths, performers: ["*"], studios: ["*"], tags: ["*"] } },
           });
           autoTagJob = r && r.data && r.data.metadataAutoTag;
         } catch (e) { logError("metadataAutoTag", e); }
@@ -914,7 +923,7 @@
             const sources = stashBoxes.map(sb => ({ source: { stash_box_endpoint: sb.endpoint } }));
             const r = await this._client.mutate({
               mutation: METADATA_IDENTIFY,
-              variables: { input: { paths: [resolvedDest], sources } },
+              variables: { input: { paths: scanPaths, sources } },
             });
             identifyJob = r && r.data && r.data.metadataIdentify;
           } else {
@@ -928,7 +937,8 @@
         dest: resolvedDest,
         scanError,
         scanJob,
-        savedFiles: ok.map(i => i.saved_as).filter(Boolean),
+        scanPaths,
+        savedFiles: ok.filter(i => i.saved_as).map(i => i.dest + "/" + i.saved_as),
         libraryAdded,
         libraryError,
         autoTagJob,
@@ -1259,6 +1269,7 @@
     <h5>Settings reference</h5>
     <dl class="mega-help-dl">
       <dt>Import destination</dt><dd>Server-side path where files land. Leave blank for the plugin default (<code>~/.stash/mega_imports</code>).</dd>
+      <dt>Create a folder for each imported MEGA folder</dt><dd>Importing the folder <code>Holidays</code> saves it to <code>&lt;destination&gt;/Holidays</code>, with its subfolders. Several folders each get their own; a different folder with the same name becomes <code>Holidays (2)</code>. Files selected on their own go straight into the destination.</dd>
       <dt>Auto-add to library</dt><dd>Registers the destination as a Stash library path so the post-import scan actually indexes it.</dd>
       <dt>Generate metadata after scan</dt><dd>Builds sprites, previews, image previews and pHashes for new items.</dd>
       <dt>Auto-Tag after import</dt><dd>Matches filenames against existing performers, tags and studios.</dd>
@@ -1719,7 +1730,7 @@
     // Actually run the import. `toImport` may be array of strings OR array of
     // {path, size} objects.  Sizes (when present) flow into per-file timeouts.
     // postActions is optional: { tags[], performers[], studio?, makeGallery, galleryTitle }
-    const runImport = async (toImport, postActions) => {
+    const runImport = async (toImport, postActions, folderRoots) => {
       // Normalize to {path, size} objects.
       let items = toImport.map(x => typeof x === "string" ? { path: x, size: undefined } : x);
 
@@ -1774,6 +1785,7 @@
           controller.signal,
           settings.concurrency,
           {
+            folderRoots: settings.keepFolders ? folderRoots : [],
             autoAddToLibrary: settings.autoAddToLibrary,
             generateAfterScan: settings.generateAfterScan,
             autoTagAfterImport: settings.autoTagAfterImport,
@@ -1784,7 +1796,7 @@
         const failed = r.items.filter(i => !i.status.startsWith("Success")).length;
         if (r.cancelled) toast.error(`Cancelled — ${r.imported} of ${items.length} imported`);
         else if (failed > 0) toast.error(`${r.imported} imported, ${failed} failed`);
-        else toast.success(`Imported ${r.imported} item(s) → ${r.dest || "default folder"}`);
+        else toast.success(`Imported ${r.imported} item(s) → ${r.scanPaths.join(", ") || r.dest || "default folder"}`);
         if (r.libraryAdded) toast.success(`Added ${r.dest} to Stash library paths`);
         if (r.libraryError) toast.error(`Couldn't auto-add to library: ${r.libraryError}`);
         if (r.scanError) toast.error(`Scan trigger failed: ${r.scanError}`);
@@ -1797,7 +1809,7 @@
         if (postActions && r.dest && (postActions.tags.length || postActions.performers.length || postActions.studio || postActions.makeGallery)) {
           try {
             const meta = await MegaApiClient.applyPostImportMetadata({
-              destPath: r.dest,
+              scanPaths: r.scanPaths,
               savedFiles: r.savedFiles,
               scanJob: r.scanJob,
               tags: postActions.tags,
@@ -1948,7 +1960,7 @@
         galleryTitle: (post.galleryTitle || "").trim(),
       };
       setPreviewState(null);
-      runImport(finalItems, postActions);
+      runImport(finalItems, postActions, previewState.selectedFolders);
     };
 
     const cancelImport = async () => {
@@ -2258,6 +2270,14 @@
             React.createElement(Form.Text, { className: "text-muted" },
               "Files land on the Stash server, not your browser. Default lives inside Stash's config directory.")
           ),
+          React.createElement(Form.Check, {
+            type: "switch", id: "mega-set-keepfolders", className: "mb-1",
+            label: "Create a folder for each imported MEGA folder",
+            checked: !!settings.keepFolders,
+            onChange: (e) => setSettings({ keepFolders: e.target.checked }),
+          }),
+          React.createElement(Form.Text, { className: "text-muted d-block mt-0 mb-2" },
+            "Importing the MEGA folder \"Holidays\" saves it to <destination>/Holidays, with its subfolders. Off: all files go straight into the destination."),
           React.createElement(Form.Check, {
             type: "switch", id: "mega-set-autoadd", className: "mb-2",
             label: "Auto-add destination to Stash library paths",
@@ -2693,7 +2713,7 @@
             )
           ),
           results.dest && React.createElement("div", { className: "mega-results-dest" },
-            "→ ", React.createElement("code", null, results.dest)
+            "→ ", React.createElement("code", null, results.scanPaths.join(", ") || results.dest)
           ),
           React.createElement(
             "div",
