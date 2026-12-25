@@ -38,7 +38,8 @@ def _fix_folders(root, conn, q, go):
         real = _name(conn, handle)
         base = mi._safe_dirname(real) if real else old
         # Only names that come from the wrong reading, "(2)" included.
-        garbled = mi._safe_dirname((real or "").encode("utf-8", "replace").decode("latin-1"))
+        # Those versions used NFC: with NFKC, "\u00b2" would become "2" and not match.
+        garbled = mi._safe_dirname((real or "").encode("utf-8", "replace").decode("latin-1"), "NFC")
         if base == garbled or not (old == garbled or old.startswith(garbled + " (")) or not (root / old).is_dir():
             continue
         new, n = base, 2

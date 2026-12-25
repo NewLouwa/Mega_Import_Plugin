@@ -1440,7 +1440,7 @@ def _slugify_filename(name):
     return out
 
 
-def _safe_dirname(name):
+def _safe_dirname(name, form="NFKC"):
     """One folder name from MEGA, usable on Linux and through a Windows share.
 
     Accents and emoji are kept, letters from styled alphabets become ordinary
@@ -1448,7 +1448,7 @@ def _safe_dirname(name):
     through, so the result always stays below the import destination.
     """
     import re, unicodedata
-    name = unicodedata.normalize("NFKC", str(name or ""))
+    name = unicodedata.normalize(form, str(name or ""))
     name = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]+', "_", name).strip().lstrip(".")
     # Most filesystems allow 255 bytes per name; cut without splitting a character.
     name = name.encode("utf-8", "ignore")[:200].decode("utf-8", "ignore").rstrip(". ")

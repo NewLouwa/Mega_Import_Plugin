@@ -1188,7 +1188,8 @@ class TestQueueStateMachine(unittest.TestCase):
         self.addCleanup(sys.path.pop, 0)
         import fix_names
         good = "\U0001d5e7\U0001d5f2\U0001d5f9 \U0001f499"
-        bad = self.mi._safe_dirname(good.encode().decode("latin-1"))
+        # What 1.8.0 really created on disk.
+        bad = "\u00f0\x9d\x97\u00a7\u00f0\x9d\x97\u00b2\u00f0\x9d\x97\u00b9 \u00f0\x9f\x92\x99"
         root = Path(self.tmpdir).resolve() / "imports"
         (root / bad / "pic").mkdir(parents=True)
         (root / "Tel \U0001f499").mkdir()       # someone else's folder
