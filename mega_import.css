@@ -1026,3 +1026,53 @@
   font-size: 12px;
   color: #94a3ad;
 }
+/* MEGA browser controls on dark Stash backgrounds */
+.modal-content:has(.mega-logo-header) .btn-outline-secondary,
+.mega-browser-page .btn-outline-secondary {
+  color: #d7e3ed;
+  border-color: #8193a2;
+}
+.modal-content:has(.mega-logo-header) .btn-outline-secondary:is(:hover, :focus):enabled,
+.mega-browser-page .btn-outline-secondary:is(:hover, :focus):enabled {
+  background-color: #394e60;
+  color: white;
+}
+.mega-browser-page .btn-outline-danger:not(:hover) { color: #ff9398; }
+.mega-browser-page .mega-crumb:not(.mega-crumb-current),
+.mega-browser-page .mega-help-section h5 { color: var(--ember, #ff9398); }
+
+.mega-browser-header,
+.mega-actions-group,
+.mega-toolbar-actions { flex-wrap: wrap; }
+.mega-browser-header { gap: 14px; }
+.mega-browser-header .title-with-logo,
+.mega-browser-page .mega-crumb { overflow-wrap: anywhere; }
+.mega-browser-page .mega-logo-header { flex-shrink: 0; }
+.mega-settings-panel .gap-3 { gap: 1rem; }
+.mega-toolbar-actions .btn { margin-left: 0 !important; white-space: nowrap; }
+.mega-toolbar-actions select { width: auto; }
+.mega-tile .mega-tile-check input {
+  position: static;
+  margin: 0;
+  width: 16px;
+  height: 16px;
+}
+
+@media (max-width: 768px) {
+  .mega-browser-actions, .mega-actions-group { width: 100%; }
+  .mega-actions-group, .mega-toolbar-actions { gap: 6px; }
+  .mega-browser-page .mega-actions-group .btn,
+  .mega-browser-page .mega-toolbar-actions .btn {
+    min-height: 38px;
+    min-width: 36px;
+    flex: 1 0 auto;
+  }
+  .mega-toolbar-actions { width: 100%; }
+  .mega-toolbar-actions select { flex: 1 0 125px; }
+  .mega-browser-page .mega-filter-group { max-width: none; }
+}
+.modal-content:has(.mega-logo-header) .gap-2 {
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mega-browser-page .mega-crumb-counts { color: #b6c0c9; }
