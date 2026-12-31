@@ -26,27 +26,29 @@
   const SESSION_STORAGE_KEY = "mega-import:session"; // persisted in localStorage (survives restarts)
   const SETTINGS_STORAGE_KEY = "mega-import:settings";
   const HISTORY_STORAGE_KEY = "mega-import:history";
-  const PATH_CACHE_KEY = "mega-import:path-cache";
+  const PATH_CACHE_KEY = "mega-import:path-cache-2";
   const PATH_CACHE_TTL = 60 * 60 * 1000; // 1h since last use
   const HISTORY_MAX_ENTRIES = 500;
   const DEFAULT_SETTINGS = {
     dest: "",
     filter: "all",
     customExts: "",
-    // Default 1: safe out-of-the-box for NFS-backed dests. The backend now
-    // serializes NFS writes regardless (local staging + paced publish), so
-    // raising this only affects download parallelism — see TECHNICAL.md.
-    concurrency: 1,
+    // Files the server downloads at the same time. Writes to a network folder
+    // stay one at a time whatever this is. Not called "concurrency" any more:
+    // browsers have an old value saved under that name, from when it did nothing.
+    parallel: 3,
     pageSize: 10,
     defaultSort: "size_asc",
     autoAddToLibrary: true,
+    keepFolders: true, // recreate imported MEGA folders under the destination
+    mediaFolders: false, // ... with "pic" and "video" inside instead of the MEGA subfolders
     generateAfterScan: false,
     autoTagAfterImport: true,
     identifyAfterImport: true,
     skipAlreadyImported: true,
     overwriteExisting: false,
   };
-  const MAX_CONCURRENCY = 5;
+  const MAX_CONCURRENCY = 5; // same as MAX_PARALLEL in mega_import.py
   // Maps a recorded import status to a human label + CSS class for the History
   // "State" column.
   const HISTORY_STATE = {
@@ -183,12 +185,23 @@
     },
   };
 
+  // Before 1.8.1, names with emoji or accents were read with the wrong encoding.
+  // Correct the paths recorded back then, or their files would no longer be
+  // recognised as already imported.
+  const repairPath = (path) => String(path || "").split("/").map(name => {
+    if (!/[\u0080-\u00ff]/.test(name) || /[^\u0000-\u00ff]/.test(name)) return name;
+    try {
+      return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(name, c => c.charCodeAt(0)));
+    } catch (e) { return name; } // it was right
+  }).join("/");
+
   const HistoryStore = {
     _listeners: new Set(),
     read() {
       try {
         const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
-        return raw ? JSON.parse(raw) : DEFAULT_HISTORY;
+        const history = raw ? JSON.parse(raw) : DEFAULT_HISTORY;
+        return { ...history, entries: (history.entries || []).map(e => ({ ...e, path: repairPath(e.path) })) };
       } catch (e) {
         logError("history read", e);
         return DEFAULT_HISTORY;
@@ -294,8 +307,9 @@
   const BULK_SCENE_UPDATE = gql`mutation MegaImport_BulkSceneUpdate($input: BulkSceneUpdateInput!) { bulkSceneUpdate(input: $input) { id } }`;
   const GALLERY_CREATE = gql`mutation MegaImport_GalleryCreate($input: GalleryCreateInput!) { galleryCreate(input: $input) { id title } }`;
   const ADD_GALLERY_IMAGES = gql`mutation MegaImport_AddGalleryImages($gallery_id: ID!, $image_ids: [ID!]!) { addGalleryImages(input: { gallery_id: $gallery_id, image_ids: $image_ids }) }`;
+  const FIND_JOB = gql`query MegaImport_FindJob($id: ID!) { findJob(input: { id: $id }) { id status } }`;
   const QUERY_CONFIG = gql`
-    query MegaImport_Config { configuration { general { stashes { path } } } }
+    query MegaImport_Config { configuration { general { stashes { path excludeImage excludeVideo } } } }
   `;
   const CONFIGURE_GENERAL = gql`
     mutation MegaImport_Configure($input: ConfigGeneralInput!) {
@@ -328,6 +342,16 @@
   //   isLoggedIn() / getSession() -> sync accessors
   //   onSessionChange(cb) -> subscribe; returns unsubscribe fn
   //   _setApolloClient(client) -> wired by ApolloCapture component on mount
+  // Copy of a request/response that is safe to log: the password and the session
+  // token both give full access to the MEGA account.
+  const SECRET_KEYS = ["password", "mfa", "session_token", "sessionToken"];
+  const redact = (obj) => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
+    const out = { ...obj };
+    SECRET_KEYS.forEach(k => { if (out[k]) out[k] = "[redacted]"; });
+    return out;
+  };
+
   const MegaApiClient = {
     _session: null,
     _listeners: new Set(),
@@ -366,6 +390,19 @@
       } catch (e) { logError("session hydrate", e); }
     },
 
+    // Reuse the session the Stash server already has, if any: a second browser
+    // or cleared site data then needs neither the password nor the token.
+    async _adoptServerSession() {
+      try {
+        const who = await this._runTask("whoami", {});
+        if (who && who.email) {
+          this._session = { email: who.email, sessionToken: null };
+          this._emitSessionChange();
+        }
+        return !!(who && who.email);
+      } catch (e) { logError("whoami", e); return false; }
+    },
+
     // Re-establish the server-side session from the stored token, WITHOUT a
     // password prompt or PoW.  Called once at startup (after the Apollo client
     // is ready).  The stored token is the source of truth: if it still works
@@ -376,16 +413,22 @@
       if (this._validateStarted) return this._session;
       this._validateStarted = true;
       const cached = this._session;            // from _hydrateSession at module load
-      if (!cached) return null;                // nothing stored → stay logged out
-      if (!cached.sessionToken) {              // incomplete legacy entry → clear
-        this._session = null; this._emitSessionChange(); return null;
+      if (!cached || !cached.sessionToken) {   // nothing to replay → ask the server
+        const adopted = await this._adoptServerSession();
+        if (!adopted && cached) { this._session = null; this._emitSessionChange(); }
+        return this._session;
       }
       try {
         await this.loginWithToken(cached.sessionToken);   // no PoW; refreshes token in storage
         console.log("[mega-import] session restored from stored token (no PoW)");
       } catch (e) {
-        console.warn("[mega-import] stored token rejected — clearing, login required:", e.message);
-        this._session = null; this._emitSessionChange();
+        // Only a rejected token logs out; a network error must not.
+        if (/expired|invalid session token/i.test(e.message)) {
+          console.warn("[mega-import] stored token rejected — login required:", e.message);
+          this._session = null; this._emitSessionChange();
+        } else {
+          console.warn("[mega-import] could not check the stored session, keeping it:", e.message);
+        }
       }
       return this._session;
     },
@@ -393,13 +436,13 @@
     _setApolloClient(client) { this._client = client; },
 
     // Per-action timeout overrides (ms).
-    // login must solve a SHA-256 Hashcash proof-of-work that MEGA's API
-    // requires; on a single-CPU container this can take 2-5 minutes.
+    // login may have to solve MEGA's anti-bot proof-of-work, whose difficulty
+    // MEGA chooses, so leave it plenty of room.
     // All other actions are fast network/IO calls capped at 2 minutes.
     _timeoutMs(action, sizeBytes) {
-      if (action === "login") return 10 * 60 * 1000;  // 10 min — PoW may take 3-5 min
+      if (action === "login") return 10 * 60 * 1000;  // 10 min
       // list/find/preview trigger a one-time full-tree fetch + SQLite ingest on
-      // the first call after login (or after the 24h index TTL). On a large
+      // the first call after login (or when MEGA cannot list the changes). On a large
       // account that fetch alone measured 3-5 min, so allow 15 min — otherwise
       // the UI times out while the backend is still (correctly) ingesting.
       // Every subsequent navigation is an indexed query (~ms).
@@ -437,7 +480,7 @@
         throw new Error("Apollo client not initialized — plugin not fully loaded");
       }
       const argsMap = Object.assign({ action }, args || {});
-      console.log(`[mega-import] _runTask → action=${action}`, argsMap);
+      console.log(`[mega-import] _runTask → action=${action}`, redact(argsMap));
       const t0 = Date.now();
 
       // opts.timeoutMs overrides the per-action default; <= 0 disables the
@@ -459,7 +502,7 @@
       try {
         const resp = await Promise.race(racers);
         const result = resp && resp.data && resp.data.runPluginOperation;
-        console.log(`[mega-import] _runTask ← action=${action} in ${Date.now() - t0}ms`, result);
+        console.log(`[mega-import] _runTask ← action=${action} in ${Date.now() - t0}ms`, redact(result));
         return result;
       } catch (e) {
         // GraphQL errors from Python's {"error": "..."} land here.
@@ -516,10 +559,9 @@
       return Promise.race([dl, stall]);
     },
 
-    async login(email, password) {
+    async login(email, password, mfa) {
       console.log("[mega-import] login: calling backend...");
-      const result = await this._runTask("login", { email, password });
-      console.log("[mega-import] login: backend responded", result);
+      const result = await this._runTask("login", mfa ? { email, password, mfa } : { email, password });
       if (!result || !result.email) {
         throw new Error("Backend returned no email — login may have failed silently");
       }
@@ -531,7 +573,6 @@
     async loginWithToken(sessionToken) {
       console.log("[mega-import] loginWithToken: calling backend...");
       const result = await this._runTask("login", { session_token: sessionToken });
-      console.log("[mega-import] loginWithToken: backend responded", result);
       if (!result || !result.email) {
         throw new Error("Backend returned no email — token may be invalid or expired");
       }
@@ -540,10 +581,10 @@
       return this._session;
     },
 
-    async previewExpansion(paths) {
+    async previewExpansion(paths, dest) {
       // Server-side recursive expansion. Returns:
       //   { total_files, total_size, by_ext: {ext:{count,bytes}}, files:[{path,size,ext}] }
-      return this._runTask("preview", { paths });
+      return this._runTask("preview", dest ? { paths, dest } : { paths });
     },
 
     async tempProgress() {
@@ -553,8 +594,8 @@
     },
 
     // Per-file download control: op = "pause" | "resume" | "cancel".
-    async queueControl(id, op) {
-      return this._runTask("queue_control", { id, op });
+    async queueControl(id, op, value) {
+      return this._runTask("queue_control", { id, op, value });
     },
 
     async queueStatus() {
@@ -593,9 +634,23 @@
       return resolved;
     },
 
+    // Resolve when a Stash job is over (finished jobs drop out of the queue, so
+    // findJob then returns null). Gives up after 30 min.
+    async _waitForJob(id) {
+      const deadline = Date.now() + 30 * 60 * 1000;
+      while (id && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 1500));
+        try {
+          const r = await this._client.query({ query: FIND_JOB, variables: { id }, fetchPolicy: "network-only" });
+          const job = r.data && r.data.findJob;
+          if (!job || ["FINISHED", "CANCELLED", "FAILED"].includes(job.status)) return;
+        } catch (e) { logError("findJob", e, { id }); return; }
+      }
+    },
+
     // After scan completes, find the just-imported items by path and apply
     // tags/performers/studio + optionally create a gallery.
-    async applyPostImportMetadata({ destPath, tags, performers, studio, galleryTitle, makeGallery }) {
+    async applyPostImportMetadata({ scanPaths, savedFiles, scanJob, tags, performers, studio, galleryTitle, makeGallery }) {
       const summary = { tags: [], performers: [], studio: null, gallery: null, taggedImages: 0, taggedScenes: 0, errors: [] };
 
       const tagIds = (await this._resolveOrCreate(tags || [], FIND_TAGS, "tags", TAG_CREATE)).map(x => x.id);
@@ -609,19 +664,30 @@
       }
       summary.studio = studioId;
 
-      // Find imported items by path-includes filter.  Wait briefly so the
-      // metadataScan job has a head-start on inserting rows.
-      await new Promise(r => setTimeout(r, 1500));
+      // The rows only exist once the scan has run.
+      await this._waitForJob(scanJob);
+
+      // The path filter returns everything ever imported into these folders, so
+      // keep only the files of THIS import; otherwise its tags and studio would
+      // be applied to all the earlier ones too.
+      const norm = (p) => String(p || "").replace(/[\\/]+/g, "/");
+      const mine = new Set((savedFiles || []).map(norm));
+      const isMine = (o) => (o.files || []).some(f => mine.has(norm(f.path)));
       let imageIds = [];
       let sceneIds = [];
-      try {
-        const ir = await this._client.query({ query: FIND_IMAGES_BY_PATH, variables: { path: destPath }, fetchPolicy: "network-only" });
-        imageIds = ((ir.data.findImages && ir.data.findImages.images) || []).map(i => i.id);
-      } catch (e) { logError("findImages", e); summary.errors.push("find images: " + (e.message || e)); }
-      try {
-        const sr = await this._client.query({ query: FIND_SCENES_BY_PATH, variables: { path: destPath }, fetchPolicy: "network-only" });
-        sceneIds = ((sr.data.findScenes && sr.data.findScenes.scenes) || []).map(s => s.id);
-      } catch (e) { logError("findScenes", e); summary.errors.push("find scenes: " + (e.message || e)); }
+      for (const path of scanPaths) {
+        try {
+          const ir = await this._client.query({ query: FIND_IMAGES_BY_PATH, variables: { path }, fetchPolicy: "network-only" });
+          imageIds.push(...((ir.data.findImages && ir.data.findImages.images) || []).filter(isMine).map(i => i.id));
+        } catch (e) { logError("findImages", e); summary.errors.push("find images: " + (e.message || e)); }
+        try {
+          const sr = await this._client.query({ query: FIND_SCENES_BY_PATH, variables: { path }, fetchPolicy: "network-only" });
+          sceneIds.push(...((sr.data.findScenes && sr.data.findScenes.scenes) || []).filter(isMine).map(s => s.id));
+        } catch (e) { logError("findScenes", e); summary.errors.push("find scenes: " + (e.message || e)); }
+      }
+      // The filter for "Trip" also matches "Trip (2)": drop the repeats.
+      imageIds = [...new Set(imageIds)];
+      sceneIds = [...new Set(sceneIds)];
 
       const updateInput = {};
       if (tagIds.length)  updateInput.tag_ids       = { mode: "ADD", ids: tagIds };
@@ -672,11 +738,6 @@
       return items.map((it, idx) => Object.assign({ id: it.path || ("search#" + idx) }, it));
     },
 
-    // Chunks imports one file per backend task and runs up to `concurrency`
-    // tasks in flight at once. Calls onProgress({ completed, total, inFlight,
-    // lastResult }) as files complete. AbortSignal stops dispatching new files
-    // and waits for in-flight tasks to settle (mid-file cancel would require
-    // killing the mega-get subprocess which we don't do).
     // Idempotently add `path` to Stash's library paths so future scans (and
     // the one we trigger after import) actually pick up files there.
     // Stash's StashConfigInput REQUIRES path + excludeImage + excludeVideo;
@@ -684,8 +745,12 @@
     async ensureInLibrary(path) {
       try {
         const cfg = await this._client.query({ query: QUERY_CONFIG, fetchPolicy: "network-only" });
-        const stashes = (cfg && cfg.data && cfg.data.configuration && cfg.data.configuration.general && cfg.data.configuration.general.stashes) || [];
-        const already = stashes.some(s => s && s.path === path);
+        const general = cfg && cfg.data && cfg.data.configuration && cfg.data.configuration.general;
+        // configureGeneral replaces the whole list: never write without having read it.
+        if (!general) throw new Error("could not read Stash library paths");
+        const stashes = general.stashes || [];
+        const norm = (p) => String(p || "").replace(/[\\/]+/g, "/").replace(/\/$/, "") + "/";
+        const already = stashes.some(s => s && norm(path).startsWith(norm(s.path)));
         if (already) {
           console.log(`[mega-import] ${path} already in Stash library paths (${stashes.length} total)`);
           return { added: false, alreadyPresent: true };
@@ -713,9 +778,9 @@
     // Enqueue paths to the BACKEND download queue (a detached worker downloads
     // them independently of the browser — closing the tab no longer stops the
     // import, since Stash and the downloads run on the same host). We then poll
-    // queue_status to drive the progress UI. `concurrency` is currently handled
-    // server-side (sequential, NFS-safe) and ignored here.
-    async downloadFiles(paths, destOverride, onProgress, signal, concurrency, opts) {
+    // queue_status to drive the progress UI. The worker downloads `parallel`
+    // files at a time.
+    async downloadFiles(paths, destOverride, onProgress, signal, parallel, opts) {
       const options = opts || {};
       const sleep = (ms) => new Promise(r => setTimeout(r, ms));
       const pathList = paths.map(p => (typeof p === "string" ? p : p.path));
@@ -724,6 +789,13 @@
       const enqArgs = { paths: pathList };
       if (destOverride) enqArgs.dest = destOverride;
       if (single) enqArgs.dest_filename = paths[0].destFilename;
+      const renames = {};
+      paths.forEach(p => { if (p && p.destFilename) renames[p.path] = p.destFilename; });
+      if (Object.keys(renames).length) enqArgs.dest_filenames = renames;
+      if (options.folderRoots && options.folderRoots.length) enqArgs.folder_roots = options.folderRoots;
+      if (options.mediaFolders) enqArgs.media_folders = true;
+      if (parallel) enqArgs.parallel = parallel;
+      enqArgs.add_library = options.autoAddToLibrary !== false;
 
       const enq = await this._runTask("enqueue", enqArgs);
       const ids = (enq && enq.ids) || [];
@@ -732,7 +804,7 @@
       const enqErrors = (enq && enq.errors) || [];
 
       let allItems = [];
-      let resolvedDest = destOverride || null;
+      let resolvedDest = null; // absolute path, known from the queued items
       let deadPolls = 0;
 
       // Poll until our enqueued items are all terminal (or the user aborts, or
@@ -750,14 +822,15 @@
           catch (e) { await sleep(2000); continue; }
 
           const mine = (st.items || []).filter(it => idset.has(it.id));
-          if (mine.length && mine[0].dest && !resolvedDest) resolvedDest = mine[0].dest;
+          if (mine.length && !resolvedDest) resolvedDest = mine[0].dest_root || mine[0].dest;
           const active = mine.filter(it => it.status === "pending" || it.status === "downloading");
-          const downloading = mine.find(it => it.status === "downloading");
+          const downloading = mine.filter(it => it.status === "downloading");
           if (onProgress) onProgress({
             completed: mine.length - active.length, total,
-            inFlight: downloading ? 1 : 0,
-            current: downloading ? downloading.path : null,
+            inFlight: downloading.length,
+            current: downloading.length ? downloading[0].path : null,
             items: mine,            // per-file rows (id/status/handle/size) for the UI
+            quotaUntil: st.quota_until,
             lastResult: null,
           });
 
@@ -785,11 +858,13 @@
 
       // Record history for every resolved item.
       allItems.forEach(it => HistoryStore.record([{
-        path: it.path, dest: resolvedDest, status: it.status,
+        path: it.path, dest: it.dest || resolvedDest || destOverride, status: it.status,
         ts: Date.now(), error: it.error || null,
       }]));
 
       const ok = allItems.filter(i => i.status === "ok");
+      // Only the folders this import wrote to, not the whole destination.
+      const scanPaths = [...new Set(ok.map(i => i.scan_path || i.dest).filter(Boolean))];
 
       // Optionally make sure the dest is registered as a Stash library path.
       // Otherwise metadataScan silently does nothing for paths outside any library.
@@ -804,12 +879,14 @@
       // Trigger Stash to scan the destination so imported files appear in the
       // library. Done once at the end, not per-file, to avoid scan thrash.
       let scanError = null;
+      let scanJob = null;
       if (ok.length > 0 && resolvedDest) {
         try {
-          await this._client.mutate({
+          const sr = await this._client.mutate({
             mutation: METADATA_SCAN,
-            variables: { input: { paths: [resolvedDest] } },
+            variables: { input: { paths: scanPaths } },
           });
+          scanJob = sr && sr.data && sr.data.metadataScan;
         } catch (e) {
           logError("metadataScan", e, { dest: resolvedDest });
           scanError = e.message || String(e);
@@ -834,7 +911,7 @@
           const r = await this._client.mutate({
             mutation: METADATA_AUTOTAG,
             // "*" = include all known performers/studios/tags as match candidates.
-            variables: { input: { paths: [resolvedDest], performers: ["*"], studios: ["*"], tags: ["*"] } },
+            variables: { input: { paths: scanPaths, performers: ["*"], studios: ["*"], tags: ["*"] } },
           });
           autoTagJob = r && r.data && r.data.metadataAutoTag;
         } catch (e) { logError("metadataAutoTag", e); }
@@ -856,7 +933,7 @@
             const sources = stashBoxes.map(sb => ({ source: { stash_box_endpoint: sb.endpoint } }));
             const r = await this._client.mutate({
               mutation: METADATA_IDENTIFY,
-              variables: { input: { paths: [resolvedDest], sources } },
+              variables: { input: { paths: scanPaths, sources } },
             });
             identifyJob = r && r.data && r.data.metadataIdentify;
           } else {
@@ -869,6 +946,9 @@
         imported: ok.length,
         dest: resolvedDest,
         scanError,
+        scanJob,
+        scanPaths,
+        savedFiles: ok.filter(i => i.saved_as).map(i => i.dest + "/" + i.saved_as),
         libraryAdded,
         libraryError,
         autoTagJob,
@@ -931,6 +1011,9 @@
     return React.createElement(Button, {
       className: "nav-utility minimal",
       title: session ? "MEGA Browser" : "MEGA Import — Log in",
+      // Fixed name: Stash Custom Links identifies a shortcut by its label, so a
+      // label that changes at login would lose its category and pin.
+      "aria-label": "MEGA Import",
       onClick,
       dangerouslySetInnerHTML: { __html: megaLogoSVG },
     });
@@ -944,7 +1027,8 @@
     const [tokenInput, setTokenInput] = React.useState("");
     const [isLoading, setIsLoading] = React.useState(false);
     const [errorMsg, setErrorMsg] = React.useState(null);
-    const [savedToken, setSavedToken] = React.useState(null); // shown after creds login
+    const [mfa, setMfa] = React.useState("");
+    const [needsMfa, setNeedsMfa] = React.useState(false); // set once MEGA asks for the code
     const [elapsed, setElapsed] = React.useState(0); // seconds since login started
     const toast = api.hooks.useToast();
 
@@ -957,7 +1041,7 @@
 
     const reset = () => {
       setEmail(""); setPassword(""); setTokenInput("");
-      setErrorMsg(null); setSavedToken(null);
+      setErrorMsg(null); setMfa(""); setNeedsMfa(false);
     };
 
     const handleClose = () => {
@@ -971,15 +1055,13 @@
       if (!email || !password) { setErrorMsg("Enter your email and password."); return; }
       setIsLoading(true); setErrorMsg(null);
       try {
-        const session = await MegaApiClient.login(email, password);
-        // Show the token for the user to copy before navigating away.
-        if (session.sessionToken) { setSavedToken(session.sessionToken); return; }
+        await MegaApiClient.login(email, password, mfa.trim());
         toast.success("Logged in to MEGA");
         reset(); onClose(); onLoggedIn();
       } catch (err) {
         const msg = (err && err.message) || "Unknown error";
-        setErrorMsg("Login failed: " + msg);
-        toast.error("MEGA login failed: " + msg);
+        if (/two-factor/i.test(msg)) { setNeedsMfa(true); setMfa(""); }
+        setErrorMsg(msg);
       } finally { setIsLoading(false); }
     };
 
@@ -994,52 +1076,13 @@
         reset(); onClose(); onLoggedIn();
       } catch (err) {
         const msg = (err && err.message) || "Unknown error";
-        setErrorMsg("Token rejected: " + msg);
-        toast.error("MEGA token login failed: " + msg);
+        setErrorMsg(msg);
       } finally { setIsLoading(false); }
     };
 
-    const handleContinueAfterToken = () => {
-      reset(); onClose(); onLoggedIn();
-    };
-
-    // Token display after successful credentials login
-    if (savedToken) {
-      return React.createElement(
-        Modal,
-        { show, onHide: handleClose, size: "md" },
-        React.createElement(Modal.Header, { closeButton: true },
-          React.createElement("div", { className: "modal-title-with-logo" },
-            React.createElement("span", { dangerouslySetInnerHTML: { __html: megaLogoSVGLarge }, className: "mega-logo-header" }),
-            React.createElement(Modal.Title, null, "Logged in!")
-          )
-        ),
-        React.createElement(Modal.Body, null,
-          React.createElement(Alert, { variant: "success" }, "✓ Logged in to MEGA successfully."),
-          React.createElement("p", { className: "small text-muted mb-1" },
-            "Save this session token to log in next time without your password:"
-          ),
-          React.createElement(Form.Control, {
-            as: "textarea", rows: 3, readOnly: true,
-            value: savedToken,
-            className: "mb-2 font-monospace small",
-            onClick: (e) => e.target.select(),
-          }),
-          React.createElement("small", { className: "text-muted" },
-            "Click the token to select it, then copy. Keep it secret — it grants full MEGA access."
-          )
-        ),
-        React.createElement(Modal.Footer, null,
-          React.createElement(Button, { variant: "primary", onClick: handleContinueAfterToken },
-            "Continue to MEGA Browser"
-          )
-        )
-      );
-    }
-
     return React.createElement(
       Modal,
-      { show, onHide: handleClose, size: "md" },
+      { show, className: "mega-modal", onHide: handleClose, size: "md" },
       React.createElement(
         Modal.Header,
         { closeButton: !isLoading },
@@ -1094,9 +1137,17 @@
                   placeholder: "MEGA password", disabled: isLoading,
                 })
               ),
+              needsMfa && React.createElement(Form.Group, { className: "mb-3" },
+                React.createElement(Form.Label, null, "Two-factor code"),
+                React.createElement(Form.Control, {
+                  type: "text", value: mfa, inputMode: "numeric", autoComplete: "one-time-code",
+                  onChange: (e) => setMfa(e.target.value),
+                  placeholder: "6-digit code", disabled: isLoading, autoFocus: true,
+                })
+              ),
               React.createElement("small", { className: "text-muted d-block mt-2" },
-                "⚠ First login solves a server challenge — may take 2–5 min. ",
-                "Copy the session token shown afterwards for instant re-login."
+                "MEGA runs an anti-bot check at login, so this can take a moment. ",
+                "You then stay logged in."
               ),
               React.createElement("button", { type: "submit", style: { display: "none" } })
             )
@@ -1114,7 +1165,7 @@
                 })
               ),
               React.createElement("small", { className: "text-muted" },
-                "A session token is shown once after email/password login."
+                "Only useful to log in without the password. Copy it from Settings in a browser that is already logged in."
               ),
               React.createElement("button", { type: "submit", style: { display: "none" } })
             )
@@ -1135,7 +1186,7 @@
                 React.createElement(Icon, { icon: faSpinner, spin: true, key: "i" }),
                 elapsed < 5
                   ? ` Signing in… ${elapsed}s`
-                  : ` Solving proof-of-work… ${elapsed}s`
+                  : ` MEGA is checking the login… ${elapsed}s`
               ]
             : [React.createElement(Icon, { icon: faSignInAlt, key: "i" }), " Sign in"]
         )
@@ -1189,7 +1240,7 @@
     <h5>Getting started</h5>
     <ol>
       <li>Open <strong>MEGA</strong> from Stash's navigation to launch the browser.</li>
-      <li>Log in with your MEGA <strong>email and password</strong>. The very first login solves MEGA's proof-of-work challenge and can take <strong>a few minutes</strong> — this is normal and happens once; the session is then stored and reused, so later visits are instant.</li>
+      <li>Log in with your MEGA <strong>email and password</strong>. MEGA runs an anti-bot check, so it can take a moment. If the account uses two-factor authentication, the code is asked for next. You then stay logged in.</li>
       <li>Credentials are sent once to the Stash server to authenticate with MEGA; they are not kept in your browser.</li>
     </ol>
     <p>Use <strong>Disconnect</strong> (top-left) to log out and clear the cached tree.</p>
@@ -1228,6 +1279,8 @@
     <h5>Settings reference</h5>
     <dl class="mega-help-dl">
       <dt>Import destination</dt><dd>Server-side path where files land. Leave blank for the plugin default (<code>~/.stash/mega_imports</code>).</dd>
+      <dt>Create a folder for each imported MEGA folder</dt><dd>Importing the folder <code>Holidays</code> saves it to <code>&lt;destination&gt;/Holidays</code>, with its subfolders. Several folders each get their own; a different folder with the same name becomes <code>Holidays (2)</code>. Files selected on their own go straight into the destination.</dd>
+      <dt>Sort those folders into "pic" and "video"</dt><dd>Pictures go to <code>Holidays/pic</code> and videos to <code>Holidays/video</code>, whatever the MEGA subfolders. Other files stay in <code>Holidays</code>. Each folder you select gets its own two, so select the folders themselves and not the one above them.</dd>
       <dt>Auto-add to library</dt><dd>Registers the destination as a Stash library path so the post-import scan actually indexes it.</dd>
       <dt>Generate metadata after scan</dt><dd>Builds sprites, previews, image previews and pHashes for new items.</dd>
       <dt>Auto-Tag after import</dt><dd>Matches filenames against existing performers, tags and studios.</dd>
@@ -1245,7 +1298,9 @@
   <section class="mega-help-section">
     <h5>Troubleshooting</h5>
     <dl class="mega-help-dl">
-      <dt>Login takes minutes</dt><dd>Expected on the first login (MEGA's proof-of-work). It's cached afterwards.</dd>
+      <dt>The first folder takes minutes</dt><dd>The plugin reads the whole file list of the account once. After that it only asks MEGA for what changed, so new files show up within 5 minutes.</dd>
+      <dt>"MEGA's transfer limit is reached"</dt><dd>MEGA limits how much you can download. The import waits on the server and resumes by itself, without losing what was downloaded.</dd>
+      <dt>"Not enough space"</dt><dd>The import would not fit on the server's disk, so nothing was started. 1 GB is always kept free.</dd>
       <dt>A download looks stuck</dt><dd>A stalled connection times out and retries automatically, resuming from its partial. If a file stays wedged, use its <strong>&#10005;</strong> to cancel and <strong>&#9654;</strong> to retry.</dd>
       <dt>Imports don't appear in the library</dt><dd>Make sure the destination is a Stash library path (enable "Auto-add to library") and that the post-import scan ran.</dd>
       <dt>Progress panel empty after reopening</dt><dd>It re-attaches on load; if the tab was closed mid-import, give it a moment to pull the queue status.</dd>
@@ -1352,8 +1407,6 @@
   // listing/import. Redirects to / and pops the login modal if not authenticated.
   const MegaBrowserPage = () => {
     const session = useSession();
-    console.log("[mega-import] MegaBrowserPage render — session=", session,
-      "localStorage=", (typeof localStorage !== "undefined" ? localStorage.getItem(SESSION_STORAGE_KEY) : null));
     const [files, setFiles] = React.useState([]);
     const [currentPath, setCurrentPath] = React.useState("/");
     const [selectedItems, setSelectedItems] = React.useState([]);
@@ -1446,6 +1499,7 @@
         try {
           const st = await MegaApiClient.queueStatus();
           if (stop) return;
+          setQuotaUntil(st.quota_until || null);
           const byId = {};
           (st.items || []).forEach(it => { byId[it.id] = it; });
           setProgressRows(prev => prev.map(r => {
@@ -1483,6 +1537,8 @@
       try { await MegaApiClient.queueControl(row.id, op); }
       catch (e) { console.error("[mega-import] queueControl failed", e); }
     }, []);
+    // Epoch seconds while the server waits for the end of MEGA's transfer limit.
+    const [quotaUntil, setQuotaUntil] = React.useState(null);
     // Pre-import preview modal state.
     // null = no modal; otherwise { loading, manifest, excluded: Set<path>, excludeExts: Set<ext> }
     const [previewState, setPreviewState] = React.useState(null);
@@ -1690,7 +1746,7 @@
     // Actually run the import. `toImport` may be array of strings OR array of
     // {path, size} objects.  Sizes (when present) flow into per-file timeouts.
     // postActions is optional: { tags[], performers[], studio?, makeGallery, galleryTitle }
-    const runImport = async (toImport, postActions) => {
+    const runImport = async (toImport, postActions, folderRoots) => {
       // Normalize to {path, size} objects.
       let items = toImport.map(x => typeof x === "string" ? { path: x, size: undefined } : x);
 
@@ -1723,6 +1779,7 @@
           (settings.dest || "").trim() || null,
           (p) => {
             setProgress(p);
+            setQuotaUntil((p && p.quotaUntil) || null);
             if (!p || !p.items) return;
             setProgressRows(prev => {
               const prevById = {};
@@ -1743,8 +1800,10 @@
             });
           },
           controller.signal,
-          settings.concurrency,
+          settings.parallel,
           {
+            folderRoots: settings.keepFolders ? folderRoots : [],
+            mediaFolders: settings.mediaFolders,
             autoAddToLibrary: settings.autoAddToLibrary,
             generateAfterScan: settings.generateAfterScan,
             autoTagAfterImport: settings.autoTagAfterImport,
@@ -1755,7 +1814,7 @@
         const failed = r.items.filter(i => !i.status.startsWith("Success")).length;
         if (r.cancelled) toast.error(`Cancelled — ${r.imported} of ${items.length} imported`);
         else if (failed > 0) toast.error(`${r.imported} imported, ${failed} failed`);
-        else toast.success(`Imported ${r.imported} item(s) → ${r.dest || "default folder"}`);
+        else toast.success(`Imported ${r.imported} item(s) → ${r.scanPaths.join(", ") || r.dest || "default folder"}`);
         if (r.libraryAdded) toast.success(`Added ${r.dest} to Stash library paths`);
         if (r.libraryError) toast.error(`Couldn't auto-add to library: ${r.libraryError}`);
         if (r.scanError) toast.error(`Scan trigger failed: ${r.scanError}`);
@@ -1768,7 +1827,9 @@
         if (postActions && r.dest && (postActions.tags.length || postActions.performers.length || postActions.studio || postActions.makeGallery)) {
           try {
             const meta = await MegaApiClient.applyPostImportMetadata({
-              destPath: r.dest,
+              scanPaths: r.scanPaths,
+              savedFiles: r.savedFiles,
+              scanJob: r.scanJob,
               tags: postActions.tags,
               performers: postActions.performers,
               studio: postActions.studio,
@@ -1849,7 +1910,7 @@
         },
       });
       try {
-        const manifest = await MegaApiClient.previewExpansion(selectedItems);
+        const manifest = await MegaApiClient.previewExpansion(selectedItems, (settings.dest || "").trim());
         setPreviewState(prev => prev && ({ ...prev, loading: false, manifest }));
       } catch (e) {
         toast.error(`Preview failed: ${e.message || e}`);
@@ -1917,7 +1978,7 @@
         galleryTitle: (post.galleryTitle || "").trim(),
       };
       setPreviewState(null);
-      runImport(finalItems, postActions);
+      runImport(finalItems, postActions, previewState.selectedFolders);
     };
 
     const cancelImport = async () => {
@@ -2115,6 +2176,17 @@
             style: { width: ((progress.completed / Math.max(progress.total, 1)) * 100) + "%" },
           })
         ),
+        quotaUntil && React.createElement(
+          Alert, { variant: "warning", className: "mt-2 mb-2 d-flex justify-content-between align-items-center" },
+          `MEGA's transfer limit is reached. The import resumes by itself around ${new Date(quotaUntil * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })}. You can close this page.`,
+          React.createElement(Button, {
+            variant: "outline-secondary", size: "sm", className: "ml-3",
+            onClick: () => {
+              setQuotaUntil(null);
+              MegaApiClient.queueControl(null, "retry_quota").catch(e => toast.error(`${e.message || e}`));
+            },
+          }, "Try now")
+        ),
         // Per-file rows. Active downloads float to the top so they're always visible.
         progressRows.length > 0 && React.createElement(
           "div",
@@ -2228,6 +2300,23 @@
               "Files land on the Stash server, not your browser. Default lives inside Stash's config directory.")
           ),
           React.createElement(Form.Check, {
+            type: "switch", id: "mega-set-keepfolders", className: "mb-1",
+            label: "Create a folder for each imported MEGA folder",
+            checked: !!settings.keepFolders,
+            onChange: (e) => setSettings({ keepFolders: e.target.checked }),
+          }),
+          React.createElement(Form.Text, { className: "text-muted d-block mt-0 mb-2" },
+            "Importing the MEGA folder \"Holidays\" saves it to <destination>/Holidays, with its subfolders. Off: all files go straight into the destination."),
+          React.createElement(Form.Check, {
+            type: "switch", id: "mega-set-mediafolders", className: "mb-1 ml-4",
+            label: "Sort those folders into \"pic\" and \"video\"",
+            checked: !!settings.mediaFolders && !!settings.keepFolders,
+            disabled: !settings.keepFolders,
+            onChange: (e) => setSettings({ mediaFolders: e.target.checked }),
+          }),
+          React.createElement(Form.Text, { className: "text-muted d-block mt-0 mb-2 ml-4" },
+            "Saves to <destination>/Holidays/pic and <destination>/Holidays/video, whatever the MEGA subfolders. To get one folder per name, select those folders and not the one above them."),
+          React.createElement(Form.Check, {
             type: "switch", id: "mega-set-autoadd", className: "mb-2",
             label: "Auto-add destination to Stash library paths",
             checked: !!settings.autoAddToLibrary,
@@ -2268,15 +2357,20 @@
               Form.Control,
               {
                 as: "select",
-                value: String(settings.concurrency),
-                onChange: (e) => setSettings({ concurrency: parseInt(e.target.value, 10) || 1 }),
+                value: String(settings.parallel),
+                onChange: (e) => {
+                  const parallel = parseInt(e.target.value, 10) || 1;
+                  setSettings({ parallel });
+                  // Applies to an import already running too.
+                  MegaApiClient.queueControl(null, "parallel", parallel).catch(err => toast.error(`${err.message || err}`));
+                },
               },
               Array.from({ length: MAX_CONCURRENCY }, (_, i) => i + 1).map(n =>
                 React.createElement("option", { key: n, value: String(n) }, n === 1 ? "1 (sequential)" : `${n} files at a time`)
               )
             ),
             React.createElement(Form.Text, { className: "text-muted" },
-              "Higher = faster on large selections; lower = gentler on bandwidth.")
+              "Files the server downloads at the same time. More is faster, above all for many small pictures. Also applies to an import already running.")
           ),
 
           // ---- Group: Browser display ----
@@ -2316,6 +2410,31 @@
                 React.createElement("option", { value: "count_asc" }, "Fewest items first"),
                 React.createElement("option", { value: "name" }, "Name (A-Z)")
               )
+            )
+          ),
+
+          // ---- Group: Session ----
+          session && session.sessionToken && React.createElement(
+            React.Fragment,
+            null,
+            React.createElement("h6", { className: "mega-settings-group" }, "Session"),
+            React.createElement("p", { className: "text-muted small mb-2" },
+              "You stay logged in, so you normally don't need this. The token gives full access to your MEGA account: keep it secret."),
+            React.createElement(
+              Button,
+              {
+                variant: "outline-secondary", size: "sm",
+                onClick: () => {
+                  // navigator.clipboard only exists over HTTPS or on localhost.
+                  if (navigator.clipboard) {
+                    navigator.clipboard.writeText(session.sessionToken)
+                      .then(() => toast.success("Session token copied"), e => toast.error(`Copy failed: ${e.message || e}`));
+                  } else {
+                    window.prompt("Copy the session token:", session.sessionToken);
+                  }
+                },
+              },
+              "Copy session token"
             )
           ),
 
@@ -2503,7 +2622,9 @@
             "div",
             { className: "loader" },
             React.createElement(Icon, { icon: faSpinner, spin: true }),
-            " Loading…"
+            " Loading…",
+            React.createElement("div", { className: "small text-muted mt-2" },
+              "The first time, the plugin reads the whole file list of the account. This can take a few minutes on a large account.")
           ),
           // Grid container — tiles flow N per row, wrapping naturally.
           React.createElement(
@@ -2635,7 +2756,7 @@
             )
           ),
           results.dest && React.createElement("div", { className: "mega-results-dest" },
-            "→ ", React.createElement("code", null, results.dest)
+            "→ ", React.createElement("code", null, results.scanPaths.join(", ") || results.dest)
           ),
           React.createElement(
             "div",
@@ -2656,7 +2777,7 @@
         // ===== Preview / confirm modal for folder imports =====
         previewState && React.createElement(
           Modal,
-          { show: true, onHide: () => setPreviewState(null), size: "lg" },
+          { show: true, className: "mega-modal", onHide: () => setPreviewState(null), size: "lg" },
           React.createElement(
             Modal.Header,
             { closeButton: true },
@@ -2683,6 +2804,12 @@
                     .filter(f => !excludeExts.has(f.ext));
                   const remainingBytes = remainingFiles.reduce((a, f) => a + (f.size || 0), 0);
                   const alreadyImported = remainingFiles.filter(f => importedSet.has(f.path)).length;
+                  const toDownload = remainingFiles
+                    .filter(f => !(settings.skipAlreadyImported && importedSet.has(f.path)))
+                    .reduce((a, f) => a + (f.size || 0), 0);
+                  const known = (n) => typeof n === "number";
+                  const tooBig = known(m.free) && toDownload + (m.keep_free || 0) > m.free;
+                  const overQuota = known(m.transfer_left) && toDownload > m.transfer_left;
                   return React.createElement(
                     React.Fragment,
                     null,
@@ -2696,6 +2823,15 @@
                       settings.skipAlreadyImported && alreadyImported > 0 && React.createElement(
                         "div", { className: "small text-warning mt-1" },
                         `${alreadyImported} of those will be skipped — already imported (toggle off in Settings to re-download).`
+                      ),
+                      known(m.free) && React.createElement(
+                        "div", { className: "small mt-1 " + (tooBig ? "text-danger" : "text-muted") },
+                        `To download: ${humanSize(toDownload) || "0 B"}. Free on the server: ${humanSize(m.free) || "0 B"}.`,
+                        tooBig && ` That does not fit (${humanSize(m.keep_free)} is always kept free): exclude some files or free some space.`
+                      ),
+                      overQuota && React.createElement(
+                        "div", { className: "small text-warning mt-1" },
+                        `Your MEGA transfer allowance has ${humanSize(m.transfer_left) || "0 B"} left. The import will pause there and resume by itself.`
                       )
                     ),
 
