@@ -1037,7 +1037,7 @@
   background-color: #394e60;
   color: white;
 }
-.mega-browser-page .btn-outline-danger:not(:hover) { color: #ff9398; }
+.mega-browser-page .btn-outline-danger:not(:hover),
 .mega-browser-page .mega-crumb:not(.mega-crumb-current),
 .mega-browser-page .mega-help-section h5 { color: var(--ember, #ff9398); }
 

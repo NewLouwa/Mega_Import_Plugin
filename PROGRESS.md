@@ -3,7 +3,7 @@
 ## v1.10.1 — 2026-12-31
 
 ### Fixed
-- Mobile layout and contrast of the controls on a dark background (1.6.2 on `main`), now together with everything since 1.6.3. Under the Stash Ember theme, breadcrumbs and help titles keep the theme's colour.
+- Mobile layout and contrast of the controls on a dark background (1.6.2 on `main`), now together with everything since 1.6.3. Under the Stash Ember theme, outlined red buttons, breadcrumbs and help titles take the theme's colour.
 
 ## v1.10.0 — 2026-12-26
 
